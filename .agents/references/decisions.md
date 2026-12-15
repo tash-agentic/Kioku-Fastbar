@@ -1,6 +1,6 @@
 # Architectural Decisions & Rejected Approaches (ADR Log)
 
-Append-only record of settled decisions and rejected approaches for `tashhhhhh/Kioku-Fastbar`.
+Append-only record of settled decisions and rejected approaches for `tash-agentic/Kioku-Fastbar`.
 
 ## Active Architecture Decisions
 
