@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Fastbar add-on updated to support nightmode.  I also added a button for reschedule and reposition (`tashhhhhh/Kioku-Fastbar`). Default branch: **`master`**.
+Fastbar add-on updated to support nightmode.  I also added a button for reschedule and reposition (`tash-agentic/Kioku-Fastbar`). Default branch: **`master`**.
 
 ## Commands
 
