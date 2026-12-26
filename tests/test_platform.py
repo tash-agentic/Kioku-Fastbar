@@ -7,6 +7,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from src.platform import (
     MOBILE_BREAKPOINT_PT,
@@ -39,6 +40,30 @@ class TestHeadlessImports(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr!r} stdout={proc.stdout!r}")
         self.assertIn("HEADLESS_OK", proc.stdout)
+
+    def test_headless_import_does_not_load_discoverable_aqt(self) -> None:
+        code = (
+            "import importlib.util, sys; "
+            "sys.path.insert(0, sys.argv[1]); "
+            "assert importlib.util.find_spec('aqt') is not None; "
+            "import src, src.config, src.platform; "
+            "assert 'aqt' not in sys.modules, 'aqt imported'; "
+            "assert 'PyQt6' not in sys.modules, 'PyQt6 imported'"
+        )
+        with TemporaryDirectory() as module_path:
+            (Path(module_path) / "aqt.py").write_text(
+                "raise SystemExit('aqt module executed during headless import')\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", code, module_path],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+        self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr!r} stdout={proc.stdout!r}")
 
     def test_platform_module_never_calls_platform_system(self) -> None:
         import ast

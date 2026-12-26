@@ -326,6 +326,7 @@ class _AppEnvAdapter:
         focus_widget_fn: Optional[Callable[[], Any]] = None,
     ) -> None:
         self._app_state_fn = app_state_fn
+        self.app_state_observed = False
         self.active_state_value = active_state_value
         self._active_window_fn = active_window_fn
         self._active_modal_fn = active_modal_fn
@@ -693,6 +694,10 @@ class DeleteCoordinator:
         """Execute Delete Note under the full B2 lifecycle, ownership, and focus contract."""
         # Supersede any prior pending request immediately.
         self._invalidate_pending()
+        if confirm_delete and not self._app_env.app_state_observed:
+            if show_tooltip is not None:
+                show_tooltip("Delete cancelled because Fastbar cannot monitor app activity.")
+            return "aborted_unobserved"
         initial_nids = selected_note_ids(browser)
         token = self._delete_generation
         self._active_request_token = token

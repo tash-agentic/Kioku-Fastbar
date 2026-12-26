@@ -275,6 +275,7 @@ class TestDeleteCoordinatorB2(unittest.TestCase):
             active_popup_fn=lambda: state["popup"],
             focus_widget_fn=lambda: state["focus"],
         )
+        adapter.app_state_observed = True  # Tests deliver foreground changes explicitly.
         state["env"] = adapter
         return state
 
@@ -1171,6 +1172,54 @@ class _ControllerBrowser(FakeBrowser):
 
 
 class TestFastbarControllerFixes(unittest.TestCase):
+    def test_failed_observer_refuses_confirmed_delete_before_save(self) -> None:
+        with _controller_fastbar_env(fail_app_state_connect=RuntimeError("connect failed")) as env:
+            fb = env["fastbar"]
+            browser = _ControllerBrowser()
+            env["app_state_box"].update(active_window=browser, focus_widget=browser.table_view)
+            ctrl = fb.BrowserToolbarController(browser)
+            with self.assertLogs("src.fastbar", level="ERROR"):
+                ctrl.attach()
+            dialog = mock.Mock(return_value=FakeDialog(accept=True))
+            tips = []
+            result = ctrl.delete_coordinator.trigger_delete(
+                browser, confirm_delete=True, dialog_factory=dialog, show_tooltip=tips.append,
+            )
+            self.assertEqual(result, "aborted_unobserved")
+            self.assertTrue(tips)
+            self.assertEqual(browser.editor.pending, [])
+            states = env["Qt"].ApplicationState
+            for state in (states.ApplicationInactive, states.ApplicationActive):
+                env["app_state_box"]["state"] = state
+                env["app"].applicationStateChanged.emit(state)
+            browser.editor.flush()
+            dialog.assert_not_called()
+            self.assertEqual(browser.form.actionDelete.trigger_count, 0)
+            ctrl.cleanup()
+
+    def test_operation_refresh_coalesces_per_browser_and_stops_on_close(self) -> None:
+        with _controller_fastbar_env() as env:
+            fb = env["fastbar"]
+            queue = env["single_shot_callbacks"]
+            first, second = _ControllerBrowser(), _ControllerBrowser()
+            a, b = fb.BrowserToolbarController(first), fb.BrowserToolbarController(second)
+            fb._CONTROLLERS.update({first: a, second: b})
+            with mock.patch.object(a, "refresh_all_states") as refresh_a, \
+                    mock.patch.object(b, "refresh_all_states") as refresh_b:
+                fb._on_operation_did_execute()
+                fb._on_operation_did_execute()
+                self.assertEqual(len(queue), 2)
+                a.delete_coordinator.begin_closing()
+                while queue:
+                    queue.pop(0)()
+                refresh_a.assert_not_called()
+                refresh_b.assert_called_once_with()
+                fb._on_operation_did_execute()
+                self.assertEqual(len(queue), 1)
+                second._closeEventHasCleanedUp = True
+                queue.pop()()
+                refresh_b.assert_called_once_with()
+
     def test_live_instance_application_state_changed_cancels_delete_and_cleans_up(self) -> None:
         with _controller_fastbar_env() as env:
             fastbar = env["fastbar"]

@@ -7,21 +7,11 @@ import ``aqt`` or ``PyQt6`` when Anki is not running.
 
 from __future__ import annotations
 
-import importlib.util
 import sys
 
 
 def _has_anki_runtime() -> bool:
-    if "aqt" in sys.modules:
-        aqt_mod = sys.modules["aqt"]
-        return getattr(aqt_mod, "mw", None) is not None
-    if importlib.util.find_spec("aqt") is None:
-        return False
-    try:
-        import aqt  # type: ignore[import-not-found]
-    except Exception:
-        return False
-    return getattr(aqt, "mw", None) is not None
+    return getattr(sys.modules.get("aqt"), "mw", None) is not None
 
 
 if _has_anki_runtime():

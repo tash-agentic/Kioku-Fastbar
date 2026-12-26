@@ -273,7 +273,9 @@ class BrowserToolbarController:
     def __init__(self, browser: Any) -> None:
         self._browser_ref = weakref.ref(browser)
         self.toolbar: Optional[QToolBar] = None
-        self.delete_coordinator = DeleteCoordinator(browser, app_env=make_qt_app_env())
+        self._app_env = make_qt_app_env()
+        self.delete_coordinator = DeleteCoordinator(browser, app_env=self._app_env)
+        self._operation_pending = False
         self._event_filter: Optional[_BrowserEventFilter] = None
         self._user_visible: Optional[bool] = None
         self._user_toggled_after_show: bool = False
@@ -297,6 +299,14 @@ class BrowserToolbarController:
         if b is None or is_qt_deleted(b):
             return None
         return b
+
+    def _live_browser(self) -> Any:
+        if self._cleaned_up or self.delete_coordinator.closing:
+            return None
+        browser = self._browser()
+        if browser is None or getattr(browser, "_closeEventHasCleanedUp", False):
+            return None
+        return browser
 
     def attach(self) -> None:
         browser = self._browser()
@@ -329,6 +339,7 @@ class BrowserToolbarController:
                 try:
                     app_state_sig.connect(self._on_app_state_changed)
                     self._app_connections.append((app_state_sig, self._on_app_state_changed))
+                    self._app_env.app_state_observed = True
                 except Exception as exc:
                     logger.error(
                         "Kioku Fastbar: failed to connect app.applicationStateChanged: %s",
@@ -641,7 +652,7 @@ class BrowserToolbarController:
     def refresh_all_states(self) -> None:
         if self._syncing_proxy or self._cleaned_up:
             return
-        browser = self._browser()
+        browser = self._live_browser()
         if browser is None:
             return
         self._syncing_proxy = True
@@ -697,6 +708,7 @@ class BrowserToolbarController:
         if self._cleaned_up:
             return
         self._cleaned_up = True
+        self._app_env.app_state_observed = False
         self.delete_coordinator.begin_closing()
         browser = self._browser()
         self.delete_coordinator.restore_close_with_callback_wrapper(browser)
@@ -816,13 +828,19 @@ def _on_undo_state_did_change(*_args: Any) -> None:
 
 def _on_operation_did_execute(*_args: Any) -> None:
     for ctrl in list(_CONTROLLERS.values()):
+        if ctrl._operation_pending or ctrl._live_browser() is None:
+            continue
+        ctrl._operation_pending = True
         ctrl_ref = weakref.ref(ctrl)
         QTimer.singleShot(0, lambda r=ctrl_ref: _deferred_op_refresh(r))
 
 
 def _deferred_op_refresh(ctrl_ref: weakref.ReferenceType[BrowserToolbarController]) -> None:
     ctrl = ctrl_ref()
-    if ctrl is not None:
+    if ctrl is None:
+        return
+    ctrl._operation_pending = False
+    if ctrl._live_browser() is not None:
         ctrl.refresh_all_states()
 
 
