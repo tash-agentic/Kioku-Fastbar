@@ -1208,3 +1208,53 @@ def resolve_toolbar_slots(
     if not slots and presence_map.get(fallback_action_id, False) is True:
         slots.append(ButtonSlot(action_id=fallback_action_id))
     return slots
+
+
+# PR 2 Mobile 8-slot density & width-budget constants (baseline 1.0x font scale).
+SHORT_LABELS_ICON_PT = 20
+SHORT_LABELS_MAX_HEIGHT_PT = 48
+SHORT_LABELS_MAX_PAD_X_PT = 2
+SHORT_LABELS_MAX_TOOLBAR_MARGINS_H_PT = 4
+SHORT_LABELS_SPACING_PT = 0
+MOBILE_TARGET_WIDTHS_PT: tuple[int, ...] = (375, 390, 430)
+MOBILE_DEFAULT_MAX_SLOT_WIDTH_375_PT = 46
+
+
+def estimate_slot_width_pt(slot: ToolbarSlot, density: str) -> int:
+    """Conservative pure-Python logical width estimate for a toolbar slot."""
+    if density == "compact":
+        return 34
+    if density == "short_labels":
+        if isinstance(slot, ButtonSlot):
+            label = ACTION_SPECS[slot.action_id].short_label
+        else:
+            label = GROUP_SPECS[slot.group_id].short_label
+        # 20pt icon + ~6.2pt/char baseline caption + 4pt total padding (<= 2pt/side)
+        text_w = int(round(len(label) * 6.2))
+        return max(SHORT_LABELS_ICON_PT + 4, text_w + 2 * SHORT_LABELS_MAX_PAD_X_PT + 10)
+    # full_labels
+    if isinstance(slot, ButtonSlot):
+        label = ACTION_SPECS[slot.action_id].full_label
+    else:
+        label = GROUP_SPECS[slot.group_id].full_label
+    return max(48, len(label) * 7 + 20)
+
+
+def estimate_toolbar_width_pt(slots: Sequence[ToolbarSlot], density: str) -> int:
+    """Estimate total horizontal toolbar width including margins and spacing."""
+    margins = SHORT_LABELS_MAX_TOOLBAR_MARGINS_H_PT if density == "short_labels" else 8
+    spacing = SHORT_LABELS_SPACING_PT if density == "short_labels" else 0
+    if not slots:
+        return margins
+    return margins + sum(estimate_slot_width_pt(s, density) for s in slots) + spacing * (len(slots) - 1)
+
+
+def mobile_default_fits_widths(
+    slots: Sequence[ToolbarSlot],
+    *,
+    density: str = "short_labels",
+    widths: Sequence[int] = MOBILE_TARGET_WIDTHS_PT,
+) -> dict[int, bool]:
+    """Return mapping of logical viewport width -> whether slots fit without overflow."""
+    est = estimate_toolbar_width_pt(slots, density)
+    return {w: est <= w for w in widths}

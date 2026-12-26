@@ -15,6 +15,10 @@ from typing import Any, Callable, Optional
 from .config import (
     ACTION_SPECS,
     GROUP_SPECS,
+    SHORT_LABELS_ICON_PT,
+    SHORT_LABELS_MAX_HEIGHT_PT,
+    SHORT_LABELS_MAX_PAD_X_PT,
+    SHORT_LABELS_SPACING_PT,
     ButtonSlot,
     GroupDropdownSlot,
     ToolbarSlot,
@@ -31,6 +35,20 @@ SIZE_PRESET_HEIGHT_PT: dict[str, int] = {
     "medium": 42,
     "large": 48,
 }
+
+
+def effective_icon_size_pt(density: str, size_preset: str) -> int:
+    if density == "short_labels" and size_preset == "medium":
+        return SHORT_LABELS_ICON_PT
+    return SIZE_PRESET_ICON_PT.get(size_preset, 16)
+
+
+def effective_toolbar_height_pt(density: str, size_preset: str) -> int:
+    if density == "short_labels":
+        return SHORT_LABELS_MAX_HEIGHT_PT
+    if density == "compact":
+        return 40 if size_preset == "small" else (42 if size_preset == "medium" else 44)
+    return SIZE_PRESET_HEIGHT_PT.get(size_preset, 42)
 
 
 def theme_colors(night_mode: bool) -> dict[str, str]:
@@ -63,8 +81,10 @@ def build_toolbar_qss(
 ) -> str:
     """Build valid Qt 6 QSS with zero ``!important`` declarations."""
     c = theme_colors(night_mode)
-    pad_x = 2 if density == "short_labels" else (4 if density == "compact" else 6)
+    pad_x = SHORT_LABELS_MAX_PAD_X_PT if density == "short_labels" else (4 if density == "compact" else 6)
     pad_y = 2 if density == "short_labels" else 3
+    spacing = SHORT_LABELS_SPACING_PT if density == "short_labels" else 0
+    margin_h = 2 if density == "short_labels" else 4
     dim_rule = (
         f"QToolButton:disabled {{ color: {c['fg_disabled']}; }}"
         if selection_dimming
@@ -75,8 +95,8 @@ def build_toolbar_qss(
         f" background-color: {c['bg']};"
         f" border: 0px;"
         f" border-bottom: 1px solid {c['border']};"
-        f" spacing: 0px;"
-        f" padding: 0px 2px;"
+        f" spacing: {spacing}px;"
+        f" padding: 0px {margin_h}px;"
         f"}}"
         f" QToolBar#KiokuFastbar QToolButton {{"
         f" background-color: transparent;"
@@ -85,6 +105,10 @@ def build_toolbar_qss(
         f" border-radius: 4px;"
         f" padding: {pad_y}px {pad_x}px;"
         f" margin: 0px;"
+        f"}}"
+        f" QToolBar#KiokuFastbar QToolButton::menu-indicator {{"
+        f" image: none;"
+        f" width: 0px;"
         f"}}"
         f" QToolBar#KiokuFastbar QToolButton:hover {{"
         f" background-color: {c['hover_bg']};"
@@ -252,9 +276,10 @@ def populate_toolbar_slots(
     instant_popup_setter: Optional[Callable[[Any], None]] = None,
     no_focus_setter: Optional[Callable[[Any], None]] = None,
     override_labels: Optional[dict[str, str]] = None,
+    override_colors: Optional[dict[str, tuple[str, str]]] = None,
     owned_items: Optional[OwnedToolbarItems] = None,
 ) -> tuple[dict[str, Any], dict[str, tuple[Any, tuple[str, ...]]]]:
-    """Populate a QToolBar strictly via ``addAction`` (PR 1 compatible)."""
+    """Populate a QToolBar strictly via ``addAction`` (native Qt 6 overflow compatible)."""
     colors = theme_colors(night_mode)
     fg = colors["fg"]
     fg_dis = colors["fg_disabled"]
@@ -262,18 +287,19 @@ def populate_toolbar_slots(
     proxies: dict[str, Any] = {}
     dropdowns: dict[str, tuple[Any, tuple[str, ...]]] = {}
 
-    def _make_proxy(action_id: str) -> Any:
+    def _make_proxy(action_id: str, *, in_menu: bool = False) -> Any:
         spec = ACTION_SPECS[action_id]
-        label = action_display_label(
-            action_id,
-            density,
-            override_label=(override_labels.get(action_id) if override_labels else None),
-        )
-        act = action_factory(browser, label)
+        override_lbl = override_labels.get(action_id) if override_labels else None
+        if in_menu and density in ("compact", "short_labels"):
+            label = override_lbl or spec.full_label
+        else:
+            label = action_display_label(action_id, density, override_label=override_lbl)
+        act = action_factory(toolbar, label)
         act.setObjectName(f"kiokuFastbarAction_{action_id}")
-        act.setToolTip(spec.full_label)
+        act.setToolTip(override_lbl or spec.full_label)
         if spec.icon:
-            act.setIcon(icon_factory(spec.icon, fg, fg_dis))
+            ic_fg, ic_dis = (override_colors.get(action_id) if override_colors else None) or (fg, fg_dis)
+            act.setIcon(icon_factory(spec.icon, ic_fg, ic_dis))
         trigger_slot = lambda _checked=False, aid=action_id: on_trigger_action(aid)
         act.triggered.connect(trigger_slot)
         if owned_items is not None:
@@ -284,14 +310,14 @@ def populate_toolbar_slots(
 
     for slot in slots:
         if isinstance(slot, ButtonSlot):
-            act = _make_proxy(slot.action_id)
+            act = _make_proxy(slot.action_id, in_menu=False)
             toolbar.addAction(act)
             btn = toolbar.widgetForAction(act) if hasattr(toolbar, "widgetForAction") else None
             if btn is not None and no_focus_setter is not None:
                 no_focus_setter(btn)
         elif isinstance(slot, GroupDropdownSlot):
             gspec = GROUP_SPECS[slot.group_id]
-            group_act = action_factory(browser, group_display_label(slot.group_id, density))
+            group_act = action_factory(toolbar, group_display_label(slot.group_id, density))
             group_act.setObjectName(f"kiokuFastbarGroup_{slot.group_id}")
             group_act.setToolTip(gspec.full_label)
             if gspec.icon:
@@ -308,10 +334,7 @@ def populate_toolbar_slots(
                 if owned_items is not None:
                     owned_items.connections.append((menu.aboutToShow, show_slot))
             for mid in slot.member_ids:
-                mspec = ACTION_SPECS[mid]
-                child_act = _make_proxy(mid)
-                if density == "compact":
-                    child_act.setText(mspec.full_label)
+                child_act = _make_proxy(mid, in_menu=True)
                 menu.addAction(child_act)
             group_act.setMenu(menu)
             toolbar.addAction(group_act)

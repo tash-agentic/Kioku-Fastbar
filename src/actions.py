@@ -19,6 +19,16 @@ from .config import (
     SIBLING_ACTION_IDS,
 )
 
+FLAG_SWATCH_COLORS: dict[int, str] = {
+    1: "#ff3b30",  # Red
+    2: "#ff9500",  # Orange
+    3: "#34c759",  # Green
+    4: "#007aff",  # Blue
+    5: "#ff2d55",  # Pink
+    6: "#00b8d4",  # Turquoise
+    7: "#af52de",  # Purple
+}
+
 logger = logging.getLogger(__name__)
 
 
@@ -130,7 +140,7 @@ def resolve_native_action(browser: Any, action_id: str) -> Any:
     return None
 
 
-def compute_presence_map(browser: Any, *, include_pr2: bool = False) -> dict[str, bool]:
+def compute_presence_map(browser: Any, *, include_pr2: bool = True) -> dict[str, bool]:
     """Compute presence map separating availability from runtime enablement.
 
     PR 1 (``include_pr2=False``): 19 built-ins + 0..2 siblings (19-21 present, max 21).
@@ -143,8 +153,70 @@ def compute_presence_map(browser: Any, *, include_pr2: bool = False) -> dict[str
         elif spec.pr2_deferred:
             presence[aid] = bool(include_pr2)
         else:
-            presence[aid] = aid in PR1_BUILTIN_ACTION_IDS or not spec.pr2_deferred
+            presence[aid] = aid in PR1_BUILTIN_ACTION_IDS
     return presence
+
+
+def is_editor_ready(browser: Any) -> bool:
+    """Return True when browser editor is ready (NewEditor or Editor with non-None note)."""
+    editor = getattr(browser, "editor", None)
+    if editor is None:
+        return False
+    cls_name = type(editor).__name__
+    if cls_name == "NewEditor" or hasattr(editor, "_saved_callbacks"):
+        return True
+    return getattr(editor, "note", None) is not None
+
+
+def _menu_flag_enabled(browser: Any) -> bool:
+    form = getattr(browser, "form", None)
+    menu_flag = getattr(form, "menuFlag", None) if form is not None else None
+    if menu_flag is None:
+        return False
+    try:
+        return bool(menu_flag.isEnabled())
+    except Exception:
+        return False
+
+
+def get_flag_labels(mw_obj: Any = None) -> dict[int, str]:
+    """Read dynamic flag labels from ``mw.flags.all()`` with safe defaults."""
+    defaults = {
+        idx: ACTION_SPECS[f"flag_{idx}"].full_label
+        for idx in range(1, 8)
+    }
+    flags_mgr = getattr(mw_obj, "flags", None) if mw_obj is not None else None
+    all_fn = getattr(flags_mgr, "all", None) if flags_mgr is not None else None
+    if not callable(all_fn):
+        return defaults
+    try:
+        for flag in all_fn():
+            num = getattr(flag, "number", None)
+            label = getattr(flag, "label", None)
+            if isinstance(num, int) and 1 <= num <= 7 and isinstance(label, str) and label.strip():
+                defaults[num] = label.strip()
+    except Exception:
+        pass
+    return defaults
+
+
+def has_valid_editor_content(browser: Any) -> bool:
+    """Editor-content eligibility separated from current editor pane visibility.
+
+    Does NOT check ``editor_pane.isVisible()`` so ``Table Only -> Editor Only``
+    can proceed whenever a valid single card is selected and the editor is ready.
+    """
+    form = getattr(browser, "form", None)
+    splitter = getattr(form, "splitter", None) if form is not None else None
+    if splitter is None or not hasattr(splitter, "count") or splitter.count() < 2:
+        return False
+    if splitter.widget(0) is None or splitter.widget(1) is None:
+        return False
+    if not is_single_card_flag(browser):
+        return False
+    if live_single_selected_card(browser) is None:
+        return False
+    return is_editor_ready(browser)
 
 
 def _is_card_buried(card: Any) -> bool:
@@ -217,13 +289,61 @@ def compute_action_state(
         buried = _is_selection_currently_buried(browser) if has_sel else False
         return ActionRuntimeState(enabled=has_sel, checked=buried, checkable=True, tooltip=spec.full_label)
 
+    # Flag 1..7: computed predicate ALWAYS authoritative over native actionRed_Flag.isEnabled()
+    if spec.flag_index is not None:
+        has_card = getattr(browser, "current_card", None) is not None and live_current_card(browser) is not None
+        enabled = _menu_flag_enabled(browser) and has_card
+        checkable = False
+        checked = False
+        text: Optional[str] = None
+        if native_action is not None:
+            try:
+                checkable = bool(native_action.isCheckable())
+                checked = bool(native_action.isChecked()) if checkable else False
+            except Exception:
+                pass
+            text_fn = getattr(native_action, "text", None)
+            if callable(text_fn):
+                try:
+                    raw_text = text_fn()
+                    if isinstance(raw_text, str) and raw_text.strip():
+                        text = raw_text.replace("&", "").strip()
+                except Exception:
+                    pass
+        return ActionRuntimeState(enabled=enabled, checked=checked, checkable=checkable, tooltip=text or spec.full_label, text=text)
+
+    # Clear Flag: computed predicate requires selection AND cached+live current card
+    if action_id == "flag_clear":
+        has_card = getattr(browser, "current_card", None) is not None and live_current_card(browser) is not None
+        enabled = table_len_selection(browser) > 0 and has_card
+        return ActionRuntimeState(enabled=enabled, tooltip=spec.full_label)
+
+    # Preview: always allow closing an open previewer, else single live card + editor ready
+    if action_id == "preview":
+        preview_open = getattr(browser, "_previewer", None) is not None
+        enabled = preview_open or (
+            is_single_card_flag(browser)
+            and live_single_selected_card(browser) is not None
+            and is_editor_ready(browser)
+        )
+        return ActionRuntimeState(enabled=enabled, checked=preview_open, checkable=True, tooltip=spec.full_label)
+
+    # View Cycle: requires splitter with >= 2 panes
+    if action_id == "view_cycle":
+        splitter = getattr(getattr(browser, "form", None), "splitter", None)
+        enabled = splitter is not None and hasattr(splitter, "count") and splitter.count() >= 2
+        return ActionRuntimeState(enabled=enabled, tooltip=spec.full_label)
+
+    # Clear Selection: requires non-empty selection
+    if action_id == "clear_selection":
+        return ActionRuntimeState(enabled=table_len_selection(browser) > 0, tooltip=spec.full_label)
+
     # Ordinary native bindings & optional sibling bindings
     if spec.binding_kind in ("ordinary", "sibling"):
         if native_action is None:
             return ActionRuntimeState(enabled=False, tooltip=spec.full_label)
         return _mirror_native_state(native_action, fallback_tooltip=spec.full_label)
 
-    # Deferred PR 2 actions default disabled in PR 1 (overridden in PR 2)
     return ActionRuntimeState(enabled=False, tooltip=spec.full_label)
 
 
@@ -286,6 +406,158 @@ def trigger_toggle_sidebar(browser: Any) -> bool:
         dock.setVisible(not bool(dock.isVisible()))
         return True
     return False
+
+
+def trigger_flag_action(browser: Any, flag_index: int) -> bool:
+    """Trigger native flag action 1..7 preserving Anki's toggle semantics."""
+    aid = f"flag_{flag_index}"
+    state = compute_action_state(aid, browser)
+    if not state.enabled:
+        return False
+    native = resolve_native_action(browser, aid)
+    if native is None:
+        return False
+    native.trigger()
+    return True
+
+
+def trigger_clear_flag(browser: Any) -> bool:
+    """Clear flag on selected cards when computed predicate holds."""
+    state = compute_action_state("flag_clear", browser)
+    if not state.enabled:
+        return False
+    fn = getattr(browser, "set_flag_of_selected_cards", None)
+    if not callable(fn):
+        return False
+    fn(0)
+    return True
+
+
+def trigger_preview(browser: Any) -> bool:
+    """Toggle card previewer when computed predicate holds."""
+    state = compute_action_state("preview", browser)
+    if not state.enabled:
+        return False
+    fn = getattr(browser, "onTogglePreview", None)
+    if not callable(fn):
+        return False
+    fn()
+    return True
+
+
+def trigger_clear_selection(browser: Any) -> bool:
+    """Clear Browser table selection when non-empty."""
+    if table_len_selection(browser) <= 0:
+        return False
+    table = _safe_table(browser)
+    fn = getattr(table, "clear_selection", None) if table is not None else None
+    if not callable(fn):
+        return False
+    fn()
+    return True
+
+
+def _pane_is_shown(pane: Any, browser: Any) -> bool:
+    if pane is None:
+        return False
+    if bool(browser.isVisible()):
+        return bool(pane.isVisible())
+    is_hidden = getattr(pane, "isHidden", None)
+    if callable(is_hidden):
+        return not bool(is_hidden())
+    return bool(pane.isVisible())
+
+
+class ViewCycleController:
+    """Independent requested-mode tracker and B4 non-blank reconciler.
+
+    Transitions: ``split -> table_only -> editor_only -> split``.
+    """
+
+    def __init__(self) -> None:
+        self._requested_mode: str = "split"
+
+    @property
+    def requested_mode(self) -> str:
+        return self._requested_mode
+
+    @requested_mode.setter
+    def requested_mode(self, mode: str) -> None:
+        if mode in ("split", "table_only", "editor_only"):
+            self._requested_mode = mode
+
+    def _get_panes(self, browser: Any) -> tuple[Any, Any]:
+        splitter = getattr(getattr(browser, "form", None), "splitter", None)
+        if splitter is None or not hasattr(splitter, "count") or splitter.count() < 2:
+            return None, None
+        return splitter.widget(0), splitter.widget(1)
+
+    def _ensure_non_blank(self, browser: Any, table_pane: Any, editor_pane: Any) -> None:
+        if not _pane_is_shown(table_pane, browser) and not _pane_is_shown(editor_pane, browser):
+            table_pane.setVisible(True)
+            self._requested_mode = "split"
+
+    def cycle(self, browser: Any, *, show_tooltip: Optional[Callable[[str], None]] = None) -> str:
+        table_pane, editor_pane = self._get_panes(browser)
+        if table_pane is None or editor_pane is None:
+            return self._requested_mode
+
+        if self._requested_mode == "split":
+            self._requested_mode = "table_only"
+            table_pane.setVisible(True)
+            editor_pane.setVisible(False)
+        elif self._requested_mode == "table_only":
+            if has_valid_editor_content(browser):
+                # Show & validate editor_pane FIRST before hiding table_pane.
+                editor_pane.setVisible(True)
+                if has_valid_editor_content(browser) and _pane_is_shown(editor_pane, browser):
+                    table_pane.setVisible(False)
+                    self._requested_mode = "editor_only"
+                else:
+                    table_pane.setVisible(True)
+                    editor_pane.setVisible(False)
+                    self._requested_mode = "split"
+            else:
+                self._requested_mode = "split"
+                table_pane.setVisible(True)
+                editor_pane.setVisible(False)
+                if show_tooltip is not None:
+                    show_tooltip("Select a single card to open Editor Only")
+        else:  # editor_only -> split
+            self._requested_mode = "split"
+            table_pane.setVisible(True)
+            editor_pane.setVisible(has_valid_editor_content(browser))
+
+        self._ensure_non_blank(browser, table_pane, editor_pane)
+        return self._requested_mode
+
+    def reconcile(self, browser: Any) -> str:
+        """Synchronously enforce requested mode and B4 non-blank invariant."""
+        table_pane, editor_pane = self._get_panes(browser)
+        if table_pane is None or editor_pane is None:
+            return self._requested_mode
+
+        if self._requested_mode == "split":
+            if not _pane_is_shown(table_pane, browser):
+                table_pane.setVisible(True)
+        elif self._requested_mode == "table_only":
+            table_pane.setVisible(True)
+            editor_pane.setVisible(False)
+        elif self._requested_mode == "editor_only":
+            if has_valid_editor_content(browser):
+                editor_pane.setVisible(True)
+                if _pane_is_shown(editor_pane, browser):
+                    table_pane.setVisible(False)
+                else:
+                    table_pane.setVisible(True)
+                    self._requested_mode = "split"
+            else:
+                self._requested_mode = "split"
+                table_pane.setVisible(True)
+                editor_pane.setVisible(False)
+
+        self._ensure_non_blank(browser, table_pane, editor_pane)
+        return self._requested_mode
 
 
 def selected_note_ids(browser: Any) -> frozenset[Any]:
@@ -1013,10 +1285,15 @@ def _supports_weakref(obj: Any) -> bool:
 __all__ = [
     "ActionRuntimeState",
     "DeleteCoordinator",
+    "FLAG_SWATCH_COLORS",
     "SIBLING_ACTION_IDS",
+    "ViewCycleController",
     "compute_action_state",
     "compute_dropdown_enabled",
     "compute_presence_map",
+    "get_flag_labels",
+    "has_valid_editor_content",
+    "is_editor_ready",
     "is_qt_deleted",
     "is_single_card_flag",
     "live_current_card",
@@ -1027,6 +1304,10 @@ __all__ = [
     "table_has_current",
     "table_len",
     "table_len_selection",
+    "trigger_clear_flag",
+    "trigger_clear_selection",
+    "trigger_flag_action",
+    "trigger_preview",
     "trigger_toggle_bury",
     "trigger_toggle_sidebar",
 ]
