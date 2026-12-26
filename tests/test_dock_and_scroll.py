@@ -1064,6 +1064,44 @@ class TestPR13AuditRegressions(unittest.TestCase):
             self.assertFalse(c1._keyboard_hidden)
             self.assertFalse(c2._keyboard_hidden)
 
+            # Post-show first tap into searchEdit from another window (old_win != new_win) or old=None MUST hide!
+            c1._first_show_done = True
+            box["active_window"] = b1
+            box["focus_widget"] = b1_search
+            app.focusChanged.emit(None, b1_search)
+            self.assertTrue(c1._keyboard_hidden)
+            c1.cleanup()
+            c2.cleanup()
+
+        # Verify post-show switch from b2 -> b1_search before b1 had ANY prior editable focus hides b1.
+        with _make_pr4_fastbar_env(content_width_box={"w": 320}, im_present=False) as env:
+            fb = env["fastbar"]
+            app = env["app"]
+            box = env["state_box"]
+            fb._CURRENT_CONFIG["profiles"]["mobile"]["keyboard_auto_hide"] = True
+
+            b1 = _PR4Browser(width=430)
+            b2 = _PR4Browser(width=430)
+            b1_search = type("QLineEdit", (), {"window": lambda _s: b1, "parent": lambda _s: None})()
+            b1.search_edit = b1_search
+            b1.form.searchEdit = b1_search
+            b2_edit = type("QLineEdit", (), {"window": lambda _s: b2, "parent": lambda _s: None})()
+
+            box["top_levels"] = [b1, b2]
+            box["active_window"] = b2
+            c1 = fb.BrowserToolbarController(b1)
+            c2 = fb.BrowserToolbarController(b2)
+            c1.attach()
+            c2.attach()
+            c1._first_show_done = True
+            c2._first_show_done = True
+
+            box["active_window"] = b1
+            box["focus_widget"] = b1_search
+            app.focusChanged.emit(b2_edit, b1_search)
+            self.assertTrue(c1._keyboard_hidden)
+            self.assertFalse(c2._keyboard_hidden)
+
             c1.cleanup()
             c2.cleanup()
 
@@ -1152,6 +1190,28 @@ class TestPR13AuditRegressions(unittest.TestCase):
             self.assertEqual(ctrl.toolbar.direct_action_adds, [])
             self.assertEqual(ctrl.toolbar.max_height_calls, [])
             self.assertEqual(ctrl.toolbar.contents_margins, (4, 0, 4, 34))
+
+            ctrl.cleanup()
+
+    def test_zero_width_startup_re_measures_and_enables_scroll_once_width_arrives(self) -> None:
+        content_box = {"w": 958}
+        with _make_pr4_fastbar_env(content_width_box=content_box) as env:
+            fb = env["fastbar"]
+            b = _PR4Browser(width=0)
+            ctrl = fb.BrowserToolbarController(b)
+            ctrl.attach()
+            # Pre-show width=0 leaves hint at 0 and scroll disabled.
+            self.assertEqual(ctrl._content_width_hint, 0)
+            self.assertFalse(ctrl._scroll_mode)
+
+            # Once real width (430 px) arrives on Show/post-restore reconcile, MUST re-measure & enable scroll!
+            b._width = 430
+            ctrl.on_browser_show()
+            self.assertEqual(ctrl._content_width_hint, 958)
+            self.assertTrue(ctrl._scroll_mode)
+            self.assertEqual(ctrl._scroll_area.fixed_width_calls, [])
+            self.assertEqual(ctrl._scroll_area.sizeHint().width(), 0)
+            self.assertEqual(ctrl.toolbar.max_height_calls, [])
 
             ctrl.cleanup()
 

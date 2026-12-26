@@ -251,9 +251,7 @@ def _on_global_focus_changed(old: Any, new: Any) -> None:
             if bid == new_bid and new_editable:
                 ctrl = _find_controller_by_browser_id(bid)
                 is_init = is_browser_search_edit_widget(new_win, new) and (
-                    (ctrl is not None and not ctrl._first_show_done)
-                    or old is None
-                    or old_win is not new_win
+                    ctrl is not None and not ctrl._first_show_done
                 )
                 kb.set_editable_focus(bid, True, is_initial_setup_search=is_init)
             else:
@@ -931,7 +929,14 @@ class BrowserToolbarController:
                 logger.warning("Kioku Fastbar: failed to connect menuFlag.changed: %s", exc)
 
     def _apply_conditional_scroll(self, browser: Any) -> None:
-        if self.toolbar is None or browser is None or is_qt_deleted(browser) or self._rebuilding or self._cleaned_up:
+        if (
+            self.toolbar is None
+            or browser is None
+            or is_qt_deleted(browser)
+            or self._rebuilding
+            or self._cleaned_up
+            or not callable(getattr(self.toolbar, "sizeHint", None))
+        ):
             return
         raw_w = self._current_browser_width(browser)
         if raw_w <= 0:
@@ -941,7 +946,7 @@ class BrowserToolbarController:
         if usable_w <= 0:
             return
         need_scroll = should_enable_scroll(self._content_width_hint, usable_w)
-        if need_scroll != self._scroll_mode:
+        if self._content_width_hint <= 0 or need_scroll != self._scroll_mode:
             self.rebuild(force=True)
 
     def _on_browser_destroyed(self, *_args: Any) -> None:
