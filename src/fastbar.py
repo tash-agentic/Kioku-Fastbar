@@ -212,6 +212,9 @@ def _open_guarded_json_dialog(parent: Optional[Any] = None) -> None:
         if not res.saved:
             status_label.setText(f"Save blocked ({res.reason}): {res.message}")
             status_label.setStyleSheet("color: #c62828; padding: 4px;")
+            if res.conflict:
+                save_btn.setEnabled(False)
+                restore_btn.setEnabled(False)
             return
         if res.saved_config is not None:
             _apply_new_config_to_all_browsers(res.saved_config)
@@ -284,6 +287,7 @@ class BrowserToolbarController:
         self._proxy_enabled: dict[str, bool] = {}
         self._native_connections: list[tuple[Any, Any]] = []
         self._app_connections: list[tuple[Any, Any]] = []
+        self._selection_connected: bool = False
         self._resize_timer: Optional[QTimer] = None
 
     def _browser(self) -> Any:
@@ -314,25 +318,25 @@ class BrowserToolbarController:
                 sig = QGuiApplication.applicationStateChanged
                 sig.connect(self._on_app_state_changed)
                 self._app_connections.append((sig, self._on_app_state_changed))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Kioku Fastbar: failed to connect applicationStateChanged: %s", exc)
             if hasattr(app, "focusChanged"):
                 try:
                     app.focusChanged.connect(self._on_focus_changed)
                     self._app_connections.append((app.focusChanged, self._on_focus_changed))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Kioku Fastbar: failed to connect focusChanged: %s", exc)
             if hasattr(app, "focusWindowChanged"):
                 try:
                     app.focusWindowChanged.connect(self._on_focus_window_changed)
                     self._app_connections.append((app.focusWindowChanged, self._on_focus_window_changed))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Kioku Fastbar: failed to connect focusWindowChanged: %s", exc)
             try:
                 app.aboutToQuit.connect(self.delete_coordinator.begin_closing)
                 self._app_connections.append((app.aboutToQuit, self.delete_coordinator.begin_closing))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Kioku Fastbar: failed to connect aboutToQuit: %s", exc)
 
         # Connect browser.destroyed cleanup
         if hasattr(browser, "destroyed"):
@@ -370,6 +374,8 @@ class BrowserToolbarController:
         QTimer.singleShot(0, lambda: _safe_reconcile(self_ref))
 
     def _connect_selection_signals(self, browser: Any) -> None:
+        if self._selection_connected:
+            return
         table = getattr(browser, "table", None)
         tv = getattr(table, "_view", None) if table is not None else None
         if tv is None:
@@ -377,6 +383,7 @@ class BrowserToolbarController:
         sm = tv.selectionModel() if hasattr(tv, "selectionModel") else None
         if sm is None:
             return
+        connected_any = False
         for sig_name in ("selectionChanged", "currentChanged"):
             sig = getattr(sm, sig_name, None)
             if sig is not None:
@@ -384,8 +391,11 @@ class BrowserToolbarController:
                     slot = self._on_selection_changed
                     sig.connect(slot)
                     self._app_connections.append((sig, slot))
+                    connected_any = True
                 except Exception:
                     pass
+        if connected_any:
+            self._selection_connected = True
 
     def _on_app_state_changed(self, state: Any) -> None:
         self.delete_coordinator.on_app_state_changed(state)
@@ -443,6 +453,7 @@ class BrowserToolbarController:
         browser = self._browser()
         if browser is None or self.toolbar is None or self._cleaned_up:
             return
+        self._connect_selection_signals(browser)
         self.rebuild(force=False)
         if not self._user_toggled_after_show:
             profile_cfg = _CURRENT_CONFIG["profiles"][self._active_profile]
@@ -625,6 +636,9 @@ class BrowserToolbarController:
                 browser,
                 confirm_delete=confirm,
                 show_tooltip=lambda msg: tooltip(msg, parent=browser),
+                layout_snapshotter=_snapshot_browser_layout,
+                layout_restorer=_restore_browser_layout,
+                reconciler=lambda _b: self.refresh_all_states(),
             )
             return
         native = resolve_native_action(browser, action_id)
@@ -659,6 +673,35 @@ class BrowserToolbarController:
             self._resize_timer = None
         if browser is not None:
             _CONTROLLERS.pop(browser, None)
+
+
+def _snapshot_browser_layout(browser: Any) -> Optional[tuple[bool, bool, list[int]]]:
+    splitter = getattr(getattr(browser, "form", None), "splitter", None)
+    if splitter is None or not hasattr(splitter, "count") or splitter.count() < 2:
+        return None
+    table_pane = splitter.widget(0)
+    editor_pane = splitter.widget(1)
+    if table_pane is None or editor_pane is None:
+        return None
+    sizes = list(splitter.sizes()) if hasattr(splitter, "sizes") else []
+    return (bool(table_pane.isVisible()), bool(editor_pane.isVisible()), sizes)
+
+
+def _restore_browser_layout(browser: Any, snapshot: tuple[bool, bool, list[int]]) -> None:
+    if browser is None or is_qt_deleted(browser):
+        return
+    splitter = getattr(getattr(browser, "form", None), "splitter", None)
+    if splitter is None or not hasattr(splitter, "count") or splitter.count() < 2:
+        return
+    table_vis, editor_vis, sizes = snapshot
+    table_pane = splitter.widget(0)
+    editor_pane = splitter.widget(1)
+    if table_pane is not None:
+        table_pane.setVisible(table_vis)
+    if editor_pane is not None:
+        editor_pane.setVisible(editor_vis)
+    if sizes and hasattr(splitter, "setSizes"):
+        splitter.setSizes(sizes)
 
 
 def _safe_reconcile(ctrl_ref: weakref.ReferenceType[BrowserToolbarController]) -> None:

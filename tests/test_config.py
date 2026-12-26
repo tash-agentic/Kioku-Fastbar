@@ -376,6 +376,22 @@ class TestMigrationAndLayout(unittest.TestCase):
         self.assertEqual(slots[0].group_id, "group_more")
         self.assertEqual(len(slots[0].member_ids), 19)
 
+        # Unknown legacy action names are skipped safely without crashing.
+        unknown = migrate_legacy_config({"sidebar_actions": [["actionDoesNotExist", "fa.star"], ["actionUndo", "fa.undo"]]})
+        self.assertEqual(unknown["profiles"]["desktop"]["item_states"]["undo"], "pinned")
+
+    def test_coexistence_with_legacy_46611790_never_alters_legacy_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            legacy_p = _write_meta(root, LEGACY_PACKAGE_ID, {"config": {"enable compact mode": True}})
+            legacy_before = legacy_p.read_bytes()
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            mgr = FakeAddonManager(root)
+            st = load_startup_config(mgr, PACKAGE_ID)
+            self.assertEqual(st.reason, "v2")
+            self.assertEqual(mgr.write_calls, [])
+            self.assertEqual(legacy_p.read_bytes(), legacy_before)
+
     def test_all_hidden_emits_recovery_button(self) -> None:
         cfg = default_config()["profiles"]["desktop"]
         cfg["item_states"] = {aid: "hidden" for aid in ACTION_IDS}

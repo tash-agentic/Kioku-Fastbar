@@ -401,6 +401,7 @@ class DeleteCoordinator:
         self._closing: bool = False
         self._delete_generation: int = 0
         self._active_delete_dialog: Any = None
+        self._active_delete_window: Any = None
         self._active_request_token: Optional[int] = None
         self._initial_nids: Optional[frozenset[Any]] = None
         self._in_own_dialog: bool = False
@@ -516,12 +517,30 @@ class DeleteCoordinator:
             return
         self._invalidate_pending()
 
+    def on_dialog_deactivate(self, dialog_win: Any) -> None:
+        if not self._in_own_dialog or self._active_delete_window is None:
+            return
+        if dialog_win is not self._active_delete_window:
+            return
+        if (
+            self._app_env.is_foreground()
+            and self._app_env.active_window() is None
+            and self._app_env.focus_widget() is None
+        ):
+            self._ownership_uncertain = True
+            return
+        self._invalidate_pending()
+
+    def on_dialog_hidden(self, dialog_win: Any) -> None:
+        if self._in_own_dialog and dialog_win is self._active_delete_window:
+            self._invalidate_pending()
+
     def on_active_window_changed(self, win: Any, browser: Any) -> None:
         if self._active_request_token is None and self._active_delete_dialog is None:
             return
         if win is browser:
             return
-        if self._in_own_dialog and self._active_delete_dialog is not None and win is self._active_delete_dialog:
+        if self._in_own_dialog and self._active_delete_window is not None and win is self._active_delete_window:
             return
         if win is not None:
             # Another window took ownership -> invalidate immediately even if Browser already lacked activation.
@@ -546,8 +565,8 @@ class DeleteCoordinator:
             return
         if _default_widget_in_window(new, browser):
             return
-        if self._in_own_dialog and self._active_delete_dialog is not None:
-            if _default_widget_in_window(new, self._active_delete_dialog):
+        if self._in_own_dialog and self._active_delete_window is not None:
+            if _default_widget_in_window(new, self._active_delete_window):
                 return
         # Focus belongs to another window -> invalidate immediately.
         self._invalidate_pending()
@@ -590,7 +609,7 @@ class DeleteCoordinator:
         active_win = self._app_env.active_window()
         if active_win is browser:
             pass
-        elif allow_own_dialog and self._active_delete_dialog is not None and active_win is self._active_delete_dialog:
+        elif allow_own_dialog and self._active_delete_window is not None and active_win is self._active_delete_window:
             pass
         else:
             return False
@@ -601,7 +620,7 @@ class DeleteCoordinator:
 
         modal = self._app_env.active_modal()
         if modal is not None:
-            if not (allow_own_dialog and self._active_delete_dialog is not None and modal is self._active_delete_dialog):
+            if not (allow_own_dialog and self._active_delete_window is not None and modal is self._active_delete_window):
                 return False
 
         focus_w = self._app_env.focus_widget()
@@ -609,8 +628,8 @@ class DeleteCoordinator:
             in_browser = _default_widget_in_window(focus_w, browser)
             in_own_dialog = (
                 allow_own_dialog
-                and self._active_delete_dialog is not None
-                and _default_widget_in_window(focus_w, self._active_delete_dialog)
+                and self._active_delete_window is not None
+                and _default_widget_in_window(focus_w, self._active_delete_window)
             )
             if not (in_browser or in_own_dialog):
                 return False
@@ -745,10 +764,14 @@ class DeleteCoordinator:
         # Build explicit Cancel-default confirmation dialog.
         factory = dialog_factory if dialog_factory is not None else _default_delete_dialog_factory
         dialog = factory(browser, len(initial_nids))
+        dialog_win = _dialog_window(dialog)
         accepted = False
+        remove_observer: Optional[Callable[[], None]] = None
         self._active_delete_dialog = dialog
+        self._active_delete_window = dialog_win
         self._in_own_dialog = True
         try:
+            remove_observer = _install_dialog_observer(self, dialog_win)
             # Recheck right before exec().
             pre_valid, pre_reason = self.is_request_valid(browser, token, initial_nids)
             if not pre_valid:
@@ -757,8 +780,11 @@ class DeleteCoordinator:
                 return "aborted_ownership"
             accepted = bool(dialog.exec())
         finally:
+            if remove_observer is not None:
+                remove_observer()
             self._in_own_dialog = False
             self._active_delete_dialog = None
+            self._active_delete_window = None
 
         if not accepted:
             return "canceled"
@@ -836,6 +862,53 @@ def _default_reveal_table_and_focus(browser: Any) -> None:
                 pass
 
 
+def _dialog_window(dialog: Any) -> Any:
+    """Return the underlying Qt window widget for a confirmation dialog wrapper."""
+    return getattr(dialog, "window_widget", dialog)
+
+
+def _install_dialog_observer(coord: DeleteCoordinator, dialog_win: Any) -> Optional[Callable[[], None]]:
+    """Temporarily observe WindowDeactivate/Hide on the confirmation dialog widget."""
+    if dialog_win is None or is_qt_deleted(dialog_win) or not hasattr(dialog_win, "installEventFilter"):
+        return None
+    try:
+        from aqt.qt import QEvent, QObject  # type: ignore[import-not-found]
+    except Exception:
+        return None
+
+    coord_ref = weakref.ref(coord)
+    win_ref = weakref.ref(dialog_win) if _supports_weakref(dialog_win) else (lambda: dialog_win)
+
+    class _DialogEventFilter(QObject):
+        def eventFilter(self, obj: Any, event: Any) -> bool:
+            c = coord_ref()
+            w = win_ref()
+            if c is None or w is None or is_qt_deleted(w) or obj is not w:
+                return False
+            etype = event.type()
+            if etype == QEvent.Type.WindowDeactivate:
+                c.on_dialog_deactivate(w)
+            elif etype == QEvent.Type.Hide:
+                c.on_dialog_hidden(w)
+            return False
+
+    obs = _DialogEventFilter(dialog_win)
+    try:
+        dialog_win.installEventFilter(obs)
+    except Exception:
+        return None
+
+    def _remove() -> None:
+        w = win_ref()
+        if w is not None and not is_qt_deleted(w) and hasattr(w, "removeEventFilter"):
+            try:
+                w.removeEventFilter(obs)
+            except Exception:
+                pass
+
+    return _remove
+
+
 class _QtDeleteDialogWrapper:
     def __init__(self, browser: Any, note_count: int) -> None:
         from aqt.qt import QMessageBox  # type: ignore[import-not-found]
@@ -849,6 +922,10 @@ class _QtDeleteDialogWrapper:
         self._cancel_btn = box.addButton(QMessageBox.StandardButton.Cancel)
         box.setDefaultButton(self._cancel_btn)
         self._box = box
+
+    @property
+    def window_widget(self) -> Any:
+        return self._box
 
     def exec(self) -> bool:
         self._box.exec()
