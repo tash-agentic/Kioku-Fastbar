@@ -42,8 +42,8 @@ from .config import (
     set_profile_option,
 )
 
-# Intermediate PR 3 boundary: PR 4 enables Placement & Keyboard Auto-Hide UI controls.
-SHOW_PR4_CONTROLS: bool = False
+# PR 4: Bottom placement and Keyboard Auto-Hide UI controls enabled.
+SHOW_PR4_CONTROLS: bool = True
 TOUCH_MIN_HEIGHT_PT = 44
 PHONE_MIN_WIDTH_PT = 375
 DIALOG_MAX_WIDTH_PT = 480
@@ -553,6 +553,24 @@ def open_settings_dialog(
         s_combo.currentIndexChanged.connect(lambda _i: ctrl.update_option("size_preset", str(s_combo.currentData())))
         content.addWidget(_configure_label(QLabel("Size Preset", container)))
         content.addWidget(s_combo)
+
+        if SHOW_PR4_CONTROLS:
+            p_combo = _configure_combo(QComboBox(container))
+            p_combo.addItem("Top", "top")
+            p_combo.addItem("Bottom", "bottom")
+            p_combo.setCurrentIndex(0 if prof["placement"] == "top" else 1)
+            p_combo.setEnabled(editable)
+            p_combo.currentIndexChanged.connect(lambda _i: ctrl.update_option("placement", str(p_combo.currentData())))
+            content.addWidget(_configure_label(QLabel("Placement", container)))
+            content.addWidget(p_combo)
+
+            kb_cb = _TouchCheckBox("Auto-hide when keyboard opens", container)
+            kb_cb.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
+            kb_cb.setMinimumWidth(0)
+            kb_cb.setChecked(bool(prof["keyboard_auto_hide"]))
+            kb_cb.setEnabled(editable)
+            kb_cb.toggled.connect(lambda checked: ctrl.update_option("keyboard_auto_hide", bool(checked)))
+            content.addWidget(kb_cb)
 
         # Group modes (single-column stacked for narrow phone widths)
         content.addWidget(_configure_label(QLabel("Group Display Modes", container)))

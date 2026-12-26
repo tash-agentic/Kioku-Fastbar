@@ -10,6 +10,8 @@
 #     protection tiers, and single revision-checked save_config() write gate
 #   - Non-destructive read-only migration from legacy package 46611790
 #   - Touch-friendly FastbarSettingsDialog consumed via setConfigAction (always returns True)
+#   - Bottom docking, Kioku safe-area handling, foreground-tracked keyboard auto-hide,
+#     and conditional horizontal overflow scrolling
 #   - Native theme_manager.night_mode & gui_hooks.theme_did_change reactivity
 #   - Hardened Delete Note lifecycle, ownership, and actual table-focus guards
 #   - Bundled complete GNU AGPL v3 and SIL OFL 1.1 license notices
@@ -90,13 +92,23 @@ from .config import (
 from .platform import detect_environment, resolve_profile
 from .settings_dialog import open_settings_dialog
 from .toolbar import (
+    ForegroundWindowTracker,
+    KeyboardAutoHideController,
     OwnedToolbarItems,
+    build_scroll_wrapper_qss,
     build_toolbar_qss,
     compute_render_signature,
     dispose_toolbar_items,
     effective_icon_size_pt,
+    effective_toolbar_height_pt,
+    is_browser_search_edit_widget,
+    is_editable_widget,
+    measure_toolbar_content_width,
     populate_toolbar_slots,
+    query_safe_area_margins,
+    should_enable_scroll,
     theme_colors,
+    usable_viewport_width,
 )
 
 logger = logging.getLogger(__name__)
@@ -107,10 +119,301 @@ VIEW_TOGGLE_OBJ = "kiokuFastbarToggle"
 VIEW_CONFIG_OBJ = "kiokuFastbarSettings"
 
 _CONTROLLERS: weakref.WeakKeyDictionary[Any, "BrowserToolbarController"] = weakref.WeakKeyDictionary()
+_ATTACHED_CONTROLLERS: dict[int, weakref.ReferenceType["BrowserToolbarController"]] = {}
 _CURRENT_CONFIG: dict[str, Any] = default_config()
 _ACTIVE_ADDON_ID: str = ""
 _INITIALIZED: bool = False
 _RESIZE_DEBOUNCE_MS = 50
+_FG_TRACKER: Optional[ForegroundWindowTracker] = None
+_KB_CONTROLLER: Optional[KeyboardAutoHideController] = None
+_APP_FILTER: Optional["_AppWindowEventFilter"] = None
+_GLOBAL_CONNECTIONS: list[tuple[Any, Any]] = []
+_GLOBAL_APP_STATE_CONNECTED: bool = False
+
+
+def _get_application_state() -> Any:
+    app = QApplication.instance()
+    if app is not None and callable(getattr(app, "applicationState", None)):
+        try:
+            return app.applicationState()
+        except (AttributeError, RuntimeError):
+            pass
+    if callable(getattr(QApplication, "applicationState", None)):
+        try:
+            return QApplication.applicationState()
+        except (AttributeError, RuntimeError):
+            pass
+    try:
+        from aqt.qt import QGuiApplication  # type: ignore[import-not-found]
+
+        if callable(getattr(QGuiApplication, "applicationState", None)):
+            return QGuiApplication.applicationState()
+    except ImportError:
+        pass
+    return Qt.ApplicationState.ApplicationActive
+
+
+def _get_input_method() -> Any:
+    app = QApplication.instance()
+    if app is not None and callable(getattr(app, "inputMethod", None)):
+        try:
+            return app.inputMethod()
+        except (AttributeError, RuntimeError):
+            pass
+    if callable(getattr(QApplication, "inputMethod", None)):
+        try:
+            return QApplication.inputMethod()
+        except (AttributeError, RuntimeError):
+            pass
+    try:
+        from aqt.qt import QGuiApplication  # type: ignore[import-not-found]
+
+        if callable(getattr(QGuiApplication, "inputMethod", None)):
+            return QGuiApplication.inputMethod()
+    except ImportError:
+        pass
+    return None
+
+
+def _prune_attached_controllers() -> None:
+    dead = [cid for cid, ref in _ATTACHED_CONTROLLERS.items() if ref() is None or ref()._cleaned_up]
+    for cid in dead:
+        _ATTACHED_CONTROLLERS.pop(cid, None)
+
+
+def _find_controller_by_browser_id(browser_id: int) -> Optional["BrowserToolbarController"]:
+    for ref in list(_ATTACHED_CONTROLLERS.values()):
+        ctrl = ref()
+        if ctrl is not None and not ctrl._cleaned_up and ctrl._browser_id == browser_id:
+            return ctrl
+    return None
+
+
+class _AppWindowEventFilter(QObject):
+    """Lightweight app-level event filter feeding ForegroundWindowTracker (B3)."""
+
+    def __init__(self, tracker: ForegroundWindowTracker, parent: Any = None) -> None:
+        super().__init__(parent)
+        self._tracker = tracker
+
+    def eventFilter(self, obj: Any, event: Any) -> bool:
+        etype = event.type()
+        if (etype == getattr(QEvent.Type, "FocusIn", None) and _KB_CONTROLLER is not None
+                and not _KB_CONTROLLER.has_input_method() and callable(getattr(obj, "window", None))):
+            # A user-directed focus change supersedes any pending setupSearch focus.
+            if event.reason() in (Qt.FocusReason.MouseFocusReason, Qt.FocusReason.TabFocusReason,
+                                  Qt.FocusReason.BacktabFocusReason, Qt.FocusReason.ShortcutFocusReason):
+                ctrl = _find_controller_by_browser_id(id(obj.window()))
+                if ctrl is not None:
+                    ctrl._pending_search_focus = False
+            return False
+        et_show = getattr(QEvent.Type, "Show", None)
+        et_activate = getattr(QEvent.Type, "WindowActivate", None)
+        et_close = getattr(QEvent.Type, "Close", None)
+        et_hide = getattr(QEvent.Type, "Hide", None)
+        if etype not in (et_show, et_activate, et_close, et_hide):
+            return False
+        if not (callable(getattr(obj, "isWidgetType", None)) and obj.isWidgetType()):
+            return False
+        if callable(getattr(obj, "isWindow", None)) and not obj.isWindow():
+            return False
+        if etype in (et_show, et_activate):
+            self._tracker.promote(obj)
+        elif etype == et_close:
+            self._tracker.on_close_request(obj)
+        elif etype == et_hide:
+            self._tracker.on_hide(obj)
+        return False
+
+
+def _on_global_app_state_changed(state: Any) -> None:
+    """Live-instance ``app.applicationStateChanged`` fan-out for keyboard recovery + Delete cancel."""
+    is_active = state == Qt.ApplicationState.ApplicationActive
+    if _KB_CONTROLLER is not None:
+        _KB_CONTROLLER.set_app_foreground(is_active)
+    for ref in list(_ATTACHED_CONTROLLERS.values()):
+        ctrl = ref()
+        if ctrl is not None and not ctrl._cleaned_up:
+            ctrl._on_app_state_changed(state)
+
+
+def _on_global_focus_changed(old: Any, new: Any) -> None:
+    kb = _KB_CONTROLLER
+    if kb is None:
+        return
+    if not kb.has_input_method():
+        wa_ime = getattr(getattr(Qt, "WidgetAttribute", None), "WA_InputMethodEnabled", None)
+        new_win = None
+        if new is not None and not is_qt_deleted(new) and callable(getattr(new, "window", None)):
+            try:
+                new_win = new.window()
+            except (AttributeError, RuntimeError):
+                new_win = None
+        new_editable = is_editable_widget(new, wa_input_method_enabled=wa_ime) if new is not None else False
+        new_bid = id(new_win) if new_win is not None else None
+        ctrl = _find_controller_by_browser_id(new_bid) if new_bid is not None else None
+        initial_search = False
+        if ctrl is not None:
+            initial_search = (not ctrl._first_show_done or ctrl._pending_search_focus) and (
+                is_browser_search_edit_widget(new_win, new)
+            )
+            ctrl._pending_search_focus = False
+        for bid in kb.registered_browser_ids():
+            if bid == new_bid and new_editable:
+                kb.set_editable_focus(bid, True, is_initial_setup_search=initial_search)
+            else:
+                kb.set_editable_focus(bid, False)
+    kb.recompute_all()
+
+
+def _on_global_app_about_to_quit() -> None:
+    for ref in list(_ATTACHED_CONTROLLERS.values()):
+        ctrl = ref()
+        if ctrl is not None and not ctrl._cleaned_up:
+            ctrl.delete_coordinator.begin_closing()
+    _teardown_global_tracking()
+
+
+def _ensure_global_tracking() -> tuple[ForegroundWindowTracker, KeyboardAutoHideController]:
+    global _FG_TRACKER, _KB_CONTROLLER, _APP_FILTER, _GLOBAL_APP_STATE_CONNECTED
+    if _FG_TRACKER is not None and _KB_CONTROLLER is not None:
+        return _FG_TRACKER, _KB_CONTROLLER
+
+    tracker = ForegroundWindowTracker(schedule_fn=lambda cb: QTimer.singleShot(0, cb))
+    kb = KeyboardAutoHideController(tracker)
+
+    def _get_qt_state() -> tuple[Any, Any, Any]:
+        app = QApplication.instance()
+        if app is None:
+            return (None, None, None)
+        focus_w = app.focusWidget() if callable(getattr(app, "focusWidget", None)) else None
+        modal_w = app.activeModalWidget() if callable(getattr(app, "activeModalWidget", None)) else None
+        active_w = app.activeWindow() if callable(getattr(app, "activeWindow", None)) else None
+        return (focus_w, modal_w, active_w)
+
+    kb.set_state_getter(_get_qt_state)
+
+    app = QApplication.instance()
+    _GLOBAL_APP_STATE_CONNECTED = False
+    if app is None:
+        logger.error(
+            "Kioku Fastbar: QApplication.instance() is None; cannot connect applicationStateChanged for Delete cancellation and keyboard recovery."
+        )
+    else:
+        if callable(getattr(app, "topLevelWidgets", None)) and callable(getattr(app, "activeWindow", None)):
+            try:
+                tracker.seed(app.topLevelWidgets(), app.activeWindow())
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug("Kioku Fastbar: tracker.seed skipped: %s", exc)
+        if callable(getattr(app, "installEventFilter", None)):
+            try:
+                filt = _AppWindowEventFilter(tracker, app)
+                app.installEventFilter(filt)
+                _APP_FILTER = filt
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                logger.warning("Kioku Fastbar: failed to install app event filter: %s", exc)
+
+        # Always connect applicationStateChanged on the LIVE QApplication instance (never unbound QGuiApplication class descriptor).
+        kb.set_app_foreground(_get_application_state() == Qt.ApplicationState.ApplicationActive)
+        app_state_sig = getattr(app, "applicationStateChanged", None)
+        if app_state_sig is None or not hasattr(app_state_sig, "connect"):
+            logger.error(
+                "Kioku Fastbar: live QApplication instance has no bound applicationStateChanged signal; Delete cancellation and keyboard recovery observer not connected."
+            )
+        else:
+            try:
+                app_state_sig.connect(_on_global_app_state_changed)
+                _GLOBAL_CONNECTIONS.append((app_state_sig, _on_global_app_state_changed))
+                _GLOBAL_APP_STATE_CONNECTED = True
+            except Exception as exc:
+                logger.error(
+                    "Kioku Fastbar: failed to connect app.applicationStateChanged: %s",
+                    exc,
+                    exc_info=True,
+                )
+
+        im = _get_input_method()
+        if im is not None:
+            try:
+                kb.set_im_visible(bool(im.isVisible()))
+            except (AttributeError, RuntimeError):
+                kb.set_im_visible(None)
+            else:
+                def _on_im_changed(_im: Any = im) -> None:
+                    if _im is None or is_qt_deleted(_im):
+                        return
+                    try:
+                        kb.set_im_visible(bool(_im.isVisible()))
+                    except (AttributeError, RuntimeError):
+                        return
+
+                for sig_name in ("visibleChanged", "keyboardRectangleChanged"):
+                    sig = getattr(im, sig_name, None)
+                    if sig is not None and hasattr(sig, "connect"):
+                        try:
+                            sig.connect(_on_im_changed)
+                            _GLOBAL_CONNECTIONS.append((sig, _on_im_changed))
+                        except Exception as exc:
+                            logger.warning("Kioku Fastbar: failed to connect inputMethod.%s: %s", sig_name, exc)
+        else:
+            kb.set_im_visible(None)
+
+        focus_sig = getattr(app, "focusChanged", None)
+        if focus_sig is not None and hasattr(focus_sig, "connect"):
+            try:
+                focus_sig.connect(_on_global_focus_changed)
+                _GLOBAL_CONNECTIONS.append((focus_sig, _on_global_focus_changed))
+            except Exception as exc:
+                logger.warning("Kioku Fastbar: failed to connect global focusChanged: %s", exc)
+
+        fw_sig = getattr(app, "focusWindowChanged", None)
+        if fw_sig is not None and hasattr(fw_sig, "connect"):
+            def _on_global_focus_window_changed(win: Any, _app: Any = app) -> None:
+                active = _app.activeWindow() if callable(getattr(_app, "activeWindow", None)) else None
+                tracker.on_focus_window_changed(win, active)
+                kb.recompute_all()
+
+            try:
+                fw_sig.connect(_on_global_focus_window_changed)
+                _GLOBAL_CONNECTIONS.append((fw_sig, _on_global_focus_window_changed))
+            except Exception as exc:
+                logger.warning("Kioku Fastbar: failed to connect global focusWindowChanged: %s", exc)
+
+        quit_sig = getattr(app, "aboutToQuit", None)
+        if quit_sig is not None and hasattr(quit_sig, "connect"):
+            try:
+                quit_sig.connect(_on_global_app_about_to_quit)
+                _GLOBAL_CONNECTIONS.append((quit_sig, _on_global_app_about_to_quit))
+            except Exception as exc:
+                logger.warning("Kioku Fastbar: failed to connect global aboutToQuit: %s", exc)
+
+    _FG_TRACKER = tracker
+    _KB_CONTROLLER = kb
+    return tracker, kb
+
+
+def _teardown_global_tracking() -> None:
+    global _FG_TRACKER, _KB_CONTROLLER, _APP_FILTER, _GLOBAL_APP_STATE_CONNECTED
+    for sig, slot in list(_GLOBAL_CONNECTIONS):
+        try:
+            sig.disconnect(slot)
+        except Exception as exc:
+            logger.debug("Kioku Fastbar: global signal disconnect skipped: %s", exc)
+    _GLOBAL_CONNECTIONS.clear()
+    _GLOBAL_APP_STATE_CONNECTED = False
+    app = QApplication.instance()
+    if app is not None and _APP_FILTER is not None and callable(getattr(app, "removeEventFilter", None)):
+        try:
+            app.removeEventFilter(_APP_FILTER)
+        except (TypeError, RuntimeError) as exc:
+            logger.debug("Kioku Fastbar: app.removeEventFilter skipped: %s", exc)
+    _APP_FILTER = None
+    if _KB_CONTROLLER is not None:
+        _KB_CONTROLLER.cleanup()
+        _KB_CONTROLLER = None
+    if _FG_TRACKER is not None:
+        _FG_TRACKER.clear()
+        _FG_TRACKER = None
 
 
 def _resolve_active_addon_id() -> str:
@@ -168,6 +471,41 @@ def on_addon_config_action() -> bool:
     return True
 
 
+def _create_horizontal_scroll_area(parent_tb: Any, preferred_height: int) -> Any:
+    """Create a horizontal ``QScrollArea`` whose size hints never inflate the parent Browser."""
+    from aqt.qt import (  # type: ignore[import-not-found]
+        QFrame,
+        QScrollArea,
+        QSizePolicy,
+    )
+
+    pref_h = max(1, int(preferred_height))
+
+    class _HorizontalToolbarScrollArea(QScrollArea):
+        def sizeHint(self) -> Any:
+            return QSize(0, pref_h)
+
+        def minimumSizeHint(self) -> Any:
+            return QSize(0, pref_h)
+
+    sa = _HorizontalToolbarScrollArea(parent_tb)
+    if hasattr(sa, "setFrameShape"):
+        sa.setFrameShape(QFrame.Shape.NoFrame)
+    if hasattr(sa, "setHorizontalScrollBarPolicy"):
+        sa.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    if hasattr(sa, "setVerticalScrollBarPolicy"):
+        sa.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    if hasattr(sa, "setWidgetResizable"):
+        sa.setWidgetResizable(False)
+    if hasattr(sa, "setMinimumWidth"):
+        sa.setMinimumWidth(0)
+    if hasattr(sa, "setSizePolicy"):
+        sa.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+    if hasattr(sa, "setFixedHeight"):
+        sa.setFixedHeight(pref_h)
+    return sa
+
+
 class _BrowserEventFilter(QObject):
     def __init__(self, controller: "BrowserToolbarController", browser: Any) -> None:
         super().__init__(browser)
@@ -180,27 +518,67 @@ class _BrowserEventFilter(QObject):
         if ctrl is None or browser is None or is_qt_deleted(browser) or obj is not browser:
             return False
         etype = event.type()
-        if etype == QEvent.Type.Close:
+        et_close = getattr(QEvent.Type, "Close", None)
+        et_hide = getattr(QEvent.Type, "Hide", None)
+        et_deact = getattr(QEvent.Type, "WindowDeactivate", None)
+        et_act = getattr(QEvent.Type, "WindowActivate", None)
+        et_show = getattr(QEvent.Type, "Show", None)
+        et_resize = getattr(QEvent.Type, "Resize", None)
+        et_font = getattr(QEvent.Type, "FontChange", None)
+        et_app_font = getattr(QEvent.Type, "ApplicationFontChange", None)
+        if et_close is not None and etype == et_close:
             # Synchronously cancel pending Delete requests before Anki ignores Close.
             ctrl.delete_coordinator.begin_closing()
             return False
-        if etype == QEvent.Type.Hide:
+        if et_hide is not None and etype == et_hide:
+            ctrl._pending_search_focus = False
             ctrl.delete_coordinator.on_browser_hidden()
             return False
-        if etype == QEvent.Type.WindowDeactivate:
+        if et_deact is not None and etype == et_deact:
             ctrl.delete_coordinator.on_window_deactivate(browser)
+            if _KB_CONTROLLER is not None and not ctrl._cleaned_up:
+                if not _KB_CONTROLLER.has_input_method():
+                    _KB_CONTROLLER.set_editable_focus(ctrl._browser_id, False)
+                _KB_CONTROLLER.recompute_for(ctrl._browser_id)
             return False
-        if etype == QEvent.Type.Show:
+        if et_act is not None and etype == et_act:
+            if _KB_CONTROLLER is not None and not ctrl._cleaned_up:
+                if not _KB_CONTROLLER.has_input_method():
+                    app = QApplication.instance()
+                    fw = app.focusWidget() if app is not None and callable(getattr(app, "focusWidget", None)) else None
+                    if fw is not None and not is_qt_deleted(fw) and callable(getattr(fw, "window", None)):
+                        try:
+                            fw_win = fw.window()
+                        except (AttributeError, RuntimeError):
+                            fw_win = None
+                        if fw_win is browser:
+                            wa_ime = getattr(getattr(Qt, "WidgetAttribute", None), "WA_InputMethodEnabled", None)
+                            if is_editable_widget(fw, wa_input_method_enabled=wa_ime):
+                                initial_search = (not ctrl._first_show_done or ctrl._pending_search_focus) and (
+                                    is_browser_search_edit_widget(browser, fw)
+                                )
+                                ctrl._pending_search_focus = False
+                                _KB_CONTROLLER.set_editable_focus(
+                                    ctrl._browser_id,
+                                    True,
+                                    is_initial_setup_search=initial_search,
+                                )
+                _KB_CONTROLLER.recompute_for(ctrl._browser_id)
+            return False
+        if et_show is not None and etype == et_show:
             ctrl.on_browser_show()
             return False
-        if etype == QEvent.Type.Resize:
+        if et_resize is not None and etype == et_resize:
             ctrl.schedule_resize_reconcile()
+            return False
+        if (et_font is not None and etype == et_font) or (et_app_font is not None and etype == et_app_font):
+            ctrl.on_font_changed()
             return False
         return False
 
 
 class BrowserToolbarController:
-    """Per-Browser lifecycle, proxy action sync, dropdown refresh, and Delete coordinator."""
+    """Per-Browser lifecycle, proxy action sync, dropdown refresh, docking, scroll, and Delete coordinator."""
 
     def __init__(self, browser: Any) -> None:
         self._browser_ref = weakref.ref(browser)
@@ -213,6 +591,7 @@ class BrowserToolbarController:
         self._user_visible: Optional[bool] = None
         self._user_toggled_after_show: bool = False
         self._first_show_done: bool = False
+        self._pending_search_focus = False
         self._rebuilding: bool = False
         self._syncing_proxy: bool = False
         self._cleaned_up: bool = False
@@ -225,10 +604,20 @@ class BrowserToolbarController:
         self._dropdowns: dict[str, tuple[Any, tuple[str, ...]]] = {}
         self._proxy_enabled: dict[str, bool] = {}
         self._owned_items: OwnedToolbarItems = OwnedToolbarItems()
+        self._items_owner_toolbar: Optional[Any] = None
         self._native_connections: list[tuple[Any, Any]] = []
         self._app_connections: list[tuple[Any, Any]] = []
+        self._safe_area_connections: list[tuple[Any, Any]] = []
+        self._connected_safe_handles: set[int] = set()
+        self._connected_screens: set[int] = set()
         self._selection_connected: bool = False
         self._resize_timer: Optional[QTimer] = None
+        self._keyboard_hidden: bool = False
+        self._scroll_mode: bool = False
+        self._scroll_area: Optional[Any] = None
+        self._inner_toolbar: Optional[Any] = None
+        self._content_width_hint: int = 0
+        self._browser_id: int = id(browser)
 
     def _browser(self) -> Any:
         b = self._browser_ref()
@@ -252,36 +641,18 @@ class BrowserToolbarController:
         if LEGACY_PACKAGE_ID in sys.modules:
             logger.warning("Kioku Fastbar: legacy package 46611790 is also loaded; using isolated object names.")
 
-        # Coexistence-safe attribute and toolbar setup
         setattr(browser, CONTROLLER_ATTR, self)
         self.delete_coordinator.install_close_with_callback_wrapper(browser)
 
         self._event_filter = _BrowserEventFilter(self, browser)
         browser.installEventFilter(self._event_filter)
 
-        # Persistent app-level observers for B2 Delete cancellation (disconnected in cleanup).
+        _prune_attached_controllers()
+        _ATTACHED_CONTROLLERS[id(self)] = weakref.ref(self)
+
+        # Connect per-Browser focus / focusWindow observers (applicationStateChanged is shared via global tracking).
         app = QApplication.instance()
-        if app is None:
-            logger.error(
-                "Kioku Fastbar: QApplication.instance() is None; cannot connect applicationStateChanged for Delete cancellation."
-            )
-        else:
-            app_state_sig = getattr(app, "applicationStateChanged", None)
-            if app_state_sig is None or not hasattr(app_state_sig, "connect"):
-                logger.error(
-                    "Kioku Fastbar: live QApplication instance has no bound applicationStateChanged signal; Delete cancellation observer not connected."
-                )
-            else:
-                try:
-                    app_state_sig.connect(self._on_app_state_changed)
-                    self._app_connections.append((app_state_sig, self._on_app_state_changed))
-                    self._app_env.app_state_observed = True
-                except Exception as exc:
-                    logger.error(
-                        "Kioku Fastbar: failed to connect app.applicationStateChanged: %s",
-                        exc,
-                        exc_info=True,
-                    )
+        if app is not None:
             if hasattr(app, "focusChanged"):
                 try:
                     app.focusChanged.connect(self._on_focus_changed)
@@ -294,11 +665,6 @@ class BrowserToolbarController:
                     self._app_connections.append((app.focusWindowChanged, self._on_focus_window_changed))
                 except Exception as exc:
                     logger.warning("Kioku Fastbar: failed to connect focusWindowChanged: %s", exc)
-            try:
-                app.aboutToQuit.connect(self.delete_coordinator.begin_closing)
-                self._app_connections.append((app.aboutToQuit, self.delete_coordinator.begin_closing))
-            except Exception as exc:
-                logger.warning("Kioku Fastbar: failed to connect aboutToQuit: %s", exc)
 
         # Connect browser.destroyed cleanup
         if hasattr(browser, "destroyed"):
@@ -310,7 +676,7 @@ class BrowserToolbarController:
         # Connect selection model signals if available
         self._connect_selection_signals(browser)
 
-        # Build locked toolbar (Top placement enforced in PRs 1–3)
+        # Build locked toolbar (Top or Bottom placement per profile config)
         tb = QToolBar("Kioku Fastbar", browser)
         tb.setObjectName(TOOLBAR_OBJECT_NAME)
         tb.setMovable(False)
@@ -318,6 +684,19 @@ class BrowserToolbarController:
         tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
         browser.addToolBar(Qt.ToolBarArea.TopToolBarArea, tb)
         self.toolbar = tb
+
+        # Register with global Kioku-aware foreground tracker, live app.applicationStateChanged, & keyboard controller.
+        _tracker, kb = _ensure_global_tracking()
+        self._app_env.app_state_observed = _GLOBAL_APP_STATE_CONNECTED
+        active_prof = self._resolve_active_profile(browser)
+        profile_cfg_init = _CURRENT_CONFIG["profiles"][active_prof]
+        kb.register_browser(
+            browser,
+            on_effective_change=self._on_keyboard_hidden_changed,
+            active_profile=active_prof,
+            keyboard_auto_hide=bool(profile_cfg_init.get("keyboard_auto_hide", False)),
+        )
+        self._connect_safe_area_signals(browser)
 
         # Resize debounce timer
         timer = QTimer(browser)
@@ -329,7 +708,7 @@ class BrowserToolbarController:
         self.rebuild(force=True)
         profile_cfg = _CURRENT_CONFIG["profiles"][self._active_profile]
         self._user_visible = bool(profile_cfg.get("visible_by_default", True))
-        tb.setVisible(self._user_visible)
+        self._apply_effective_visibility()
 
         # Guarded zero-delay post-restore reconciliation
         self_ref = weakref.ref(self)
@@ -371,7 +750,7 @@ class BrowserToolbarController:
         browser = self._live_browser()
         if browser is not None:
             app = QApplication.instance()
-            active = app.activeWindow() if app is not None and hasattr(app, "activeWindow") else None
+            active = app.activeWindow() if app is not None and callable(getattr(app, "activeWindow", None)) else None
             self.delete_coordinator.on_active_window_changed(active, browser)
             self.sync_action_proxy("preview")
 
@@ -382,18 +761,262 @@ class BrowserToolbarController:
             self.view_cycle.reconcile(browser)
         self.refresh_all_states()
 
+    def _on_keyboard_hidden_changed(self, hidden: bool) -> None:
+        self._keyboard_hidden = bool(hidden)
+        self._apply_effective_visibility()
+
+    def _apply_effective_visibility(self) -> None:
+        if self.toolbar is None or is_qt_deleted(self.toolbar) or self._cleaned_up:
+            return
+        user_vis = True if self._user_visible is None else bool(self._user_visible)
+        self.toolbar.setVisible(KeyboardAutoHideController.effective_visible(user_vis, self._keyboard_hidden))
+
+    def _connect_safe_area_signals(self, browser: Any) -> None:
+        if browser is None or is_qt_deleted(browser):
+            return
+        ctrl_ref = weakref.ref(self)
+
+        def _recompute(*_args: Any) -> None:
+            c = ctrl_ref()
+            if c is None or c._cleaned_up:
+                return
+            c._apply_safe_area_padding()
+            b = c._browser()
+            if b is not None:
+                c._apply_conditional_scroll(b)
+
+        handle = browser.windowHandle() if callable(getattr(browser, "windowHandle", None)) else None
+        if handle is not None and not is_qt_deleted(handle) and hasattr(handle, "safeAreaMarginsChanged"):
+            hid = id(handle)
+            if hid not in self._connected_safe_handles:
+                try:
+                    handle.safeAreaMarginsChanged.connect(_recompute)
+                    self._safe_area_connections.append((handle.safeAreaMarginsChanged, _recompute))
+                    self._connected_safe_handles.add(hid)
+                except Exception as exc:
+                    logger.warning("Kioku Fastbar: failed to connect safeAreaMarginsChanged: %s", exc)
+        scr = browser.screen() if callable(getattr(browser, "screen", None)) else None
+        if scr is not None and not is_qt_deleted(scr):
+            sid = id(scr)
+            if sid not in self._connected_screens:
+                connected_any = False
+                for sig_name in ("orientationChanged", "geometryChanged"):
+                    sig = getattr(scr, sig_name, None)
+                    if sig is not None:
+                        try:
+                            sig.connect(_recompute)
+                            self._safe_area_connections.append((sig, _recompute))
+                            connected_any = True
+                        except Exception as exc:
+                            logger.warning("Kioku Fastbar: failed to connect screen.%s: %s", sig_name, exc)
+                if connected_any:
+                    self._connected_screens.add(sid)
+
+    def _apply_safe_area_padding(self) -> None:
+        browser = self._browser()
+        if browser is None or self.toolbar is None or is_qt_deleted(self.toolbar) or self._cleaned_up:
+            return
+        profile_cfg = _CURRENT_CONFIG["profiles"][self._active_profile]
+        placement = str(profile_cfg.get("placement", "top"))
+        left, _top, right, bottom = query_safe_area_margins(browser)
+        pad_bottom = bottom if placement == "bottom" else 0
+        if hasattr(self.toolbar, "setContentsMargins"):
+            self.toolbar.setContentsMargins(left, 0, right, pad_bottom)
+
+    def _apply_dock_area(self, browser: Any, placement: str) -> bool:
+        tb = self.toolbar
+        if tb is None or is_qt_deleted(tb) or browser is None or is_qt_deleted(browser):
+            return False
+        if hasattr(tb, "setMovable"):
+            tb.setMovable(False)
+        if hasattr(tb, "setFloatable"):
+            tb.setFloatable(False)
+        area = Qt.ToolBarArea.BottomToolBarArea if placement == "bottom" else Qt.ToolBarArea.TopToolBarArea
+        needs_redock = True
+        if hasattr(browser, "toolBarArea"):
+            current_area = browser.toolBarArea(tb)
+            is_floating = bool(tb.isFloating()) if hasattr(tb, "isFloating") else False
+            needs_redock = (current_area != area) or is_floating
+        if needs_redock and hasattr(browser, "addToolBar"):
+            browser.addToolBar(area, tb)
+            return True
+        return False
+
+    def _current_browser_width(self, browser: Any) -> int:
+        if browser is None or is_qt_deleted(browser):
+            return 0
+        if callable(getattr(browser, "width", None)):
+            w = int(browser.width())
+            if w > 0:
+                return w
+        scr = browser.screen() if callable(getattr(browser, "screen", None)) else None
+        if scr is not None and callable(getattr(scr, "availableGeometry", None)):
+            return int(scr.availableGeometry().width())
+        return 0
+
+    def _dispose_toolbar_items(self) -> None:
+        owner_tb = self._items_owner_toolbar if self._items_owner_toolbar is not None else self.toolbar
+        dispose_toolbar_items(owner_tb, self._owned_items, is_deleted=is_qt_deleted)
+        self._items_owner_toolbar = None
+        self._proxies.clear()
+        self._menu_proxy_ids.clear()
+        self._dropdowns.clear()
+        self._proxy_enabled.clear()
+
+    def _teardown_scroll_area(self) -> None:
+        sa = self._scroll_area
+        inner = self._inner_toolbar
+        self._scroll_area = None
+        self._inner_toolbar = None
+        self._scroll_mode = False
+        if sa is not None and not is_qt_deleted(sa):
+            try:
+                from aqt.qt import QScroller  # type: ignore[import-not-found]
+
+                QScroller.ungrabGesture(sa.viewport())
+            except Exception as exc:
+                logger.debug("Kioku Fastbar: QScroller.ungrabGesture skipped: %s", exc)
+            try:
+                sa.deleteLater()
+            except (TypeError, RuntimeError) as exc:
+                logger.debug("Kioku Fastbar: scroll area deleteLater skipped: %s", exc)
+        if inner is not None and not is_qt_deleted(inner):
+            try:
+                inner.deleteLater()
+            except (TypeError, RuntimeError) as exc:
+                logger.debug("Kioku Fastbar: inner toolbar deleteLater skipped: %s", exc)
+
+    def _populate_toolbar_widgets(
+        self,
+        target_tb: Any,
+        browser: Any,
+        profile_cfg: dict[str, Any],
+        night_mode: bool,
+        presence_map: dict[str, bool],
+        flag_labels_map: dict[int, str],
+        owned_items: OwnedToolbarItems,
+    ) -> tuple[dict[str, Any], dict[str, tuple[Any, tuple[str, ...]]]]:
+        density = str(profile_cfg.get("density", "full_labels"))
+        size_preset = str(profile_cfg.get("size_preset", "medium"))
+        selection_dimming = bool(profile_cfg.get("selection_dimming", True))
+        icon_pt = effective_icon_size_pt(density, size_preset)
+        target_tb.setIconSize(QSize(icon_pt, icon_pt))
+        if density == "compact":
+            target_tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        else:
+            target_tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+        target_tb.setStyleSheet(
+            build_toolbar_qss(
+                night_mode=night_mode,
+                density=density,
+                size_preset=size_preset,
+                selection_dimming=selection_dimming,
+            )
+        )
+
+        slots = resolve_toolbar_slots(profile_cfg, presence_map, fallback_action_id="fastbar_settings")
+        override_labels = {f"flag_{i}": lbl for i, lbl in flag_labels_map.items()}
+        dis_color = theme_colors(night_mode)["fg_disabled"]
+        override_colors = {f"flag_{i}": (FLAG_SWATCH_COLORS[i], dis_color) for i in range(1, 8)}
+
+        def _instant_popup(btn: Any) -> None:
+            if hasattr(btn, "setPopupMode"):
+                btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+
+        def _no_focus(btn: Any) -> None:
+            if hasattr(btn, "setFocusPolicy"):
+                btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+        return populate_toolbar_slots(
+            target_tb,
+            slots,
+            browser=browser,
+            density=density,
+            size_preset=size_preset,
+            night_mode=night_mode,
+            icon_factory=_make_qta_icon,
+            action_factory=lambda parent, text: QAction(text, parent),
+            menu_factory=lambda parent: QMenu(parent),
+            on_trigger_action=self.trigger_action,
+            on_before_menu_show=lambda _gid: self.refresh_all_states(),
+            instant_popup_setter=_instant_popup,
+            no_focus_setter=_no_focus,
+            override_labels=override_labels,
+            override_colors=override_colors,
+            owned_items=owned_items,
+        )
+
+    def _connect_native_signals(self, browser: Any) -> None:
+        for aid in self._proxies:
+            native = resolve_native_action(browser, aid)
+            if native is not None and hasattr(native, "changed"):
+                slot = lambda action_id=aid: self.sync_action_proxy(action_id)
+                try:
+                    native.changed.connect(slot)
+                    self._native_connections.append((native.changed, slot))
+                except Exception as exc:
+                    logger.warning("Kioku Fastbar: failed to connect native.changed for %s: %s", aid, exc)
+
+        menu_flag = getattr(getattr(browser, "form", None), "menuFlag", None)
+        menu_flag_act = menu_flag.menuAction() if menu_flag is not None and hasattr(menu_flag, "menuAction") else None
+        if menu_flag_act is not None and hasattr(menu_flag_act, "changed"):
+            try:
+                menu_flag_act.changed.connect(self._on_flag_menu_changed)
+                self._native_connections.append((menu_flag_act.changed, self._on_flag_menu_changed))
+            except Exception as exc:
+                logger.warning("Kioku Fastbar: failed to connect menuFlag.changed: %s", exc)
+
+    def _apply_conditional_scroll(self, browser: Any) -> None:
+        if (
+            self.toolbar is None
+            or browser is None
+            or is_qt_deleted(browser)
+            or self._rebuilding
+            or self._cleaned_up
+            or not callable(getattr(self.toolbar, "sizeHint", None))
+        ):
+            return
+        raw_w = self._current_browser_width(browser)
+        if raw_w <= 0:
+            return
+        left, _top, right, _bottom = query_safe_area_margins(browser)
+        usable_w = usable_viewport_width(raw_w, left, right)
+        if usable_w <= 0:
+            return
+        need_scroll = should_enable_scroll(self._content_width_hint, usable_w)
+        if self._content_width_hint <= 0 or need_scroll != self._scroll_mode:
+            self.rebuild(force=True)
+
     def _on_browser_destroyed(self, *_args: Any) -> None:
+        if _FG_TRACKER is not None:
+            _FG_TRACKER.on_destroyed(self._browser_id)
         self.cleanup()
 
     def on_browser_show(self) -> None:
         if self._first_show_done or self._cleaned_up:
             return
+        # Qt remembers pre-show focus on the window but can emit focusChanged
+        # only after Show, once the application activates that window.
+        browser = self._live_browser()
+        if browser is None:
+            return
+        if _KB_CONTROLLER is not None and not _KB_CONTROLLER.has_input_method():
+            focused = browser.focusWidget() if callable(getattr(browser, "focusWidget", None)) else None
+            self._pending_search_focus = is_browser_search_edit_widget(browser, focused)
         self._first_show_done = True
         self.post_restore_reconcile()
+
+    def on_font_changed(self) -> None:
+        if self._cleaned_up or self._rebuilding:
+            return
+        self._content_width_hint = 0
+        self.rebuild(force=True)
 
     def schedule_resize_reconcile(self) -> None:
         if self._cleaned_up or self._resize_timer is None:
             return
+        self._apply_safe_area_padding()
+        self._apply_conditional_scroll(self._browser())
         if _CURRENT_CONFIG.get("profile_mode") == "auto":
             self._resize_timer.start(_RESIZE_DEBOUNCE_MS)
 
@@ -404,50 +1027,29 @@ class BrowserToolbarController:
 
     def _resolve_active_profile(self, browser: Any) -> str:
         width: Optional[float] = None
-        if browser is not None and not is_qt_deleted(browser):
-            w = browser.width()
-            if w > 0:
-                width = float(w)
-            else:
-                scr = browser.screen() if hasattr(browser, "screen") else None
-                if scr is not None:
-                    width = float(scr.availableGeometry().width())
+        w = self._current_browser_width(browser)
+        if w > 0:
+            width = float(w)
         env = detect_environment(available_width=width)
         return resolve_profile(_CURRENT_CONFIG.get("profile_mode", "auto"), env)
-
-    def _reconcile_top_dock_placement(self, browser: Any) -> bool:
-        """Reconcile PR 1 locked Top dock placement even if restoreState() moved or floated the toolbar."""
-        tb = self.toolbar
-        if tb is None or is_qt_deleted(tb) or browser is None or is_qt_deleted(browser):
-            return False
-        if hasattr(tb, "setMovable"):
-            tb.setMovable(False)
-        if hasattr(tb, "setFloatable"):
-            tb.setFloatable(False)
-        top_area = Qt.ToolBarArea.TopToolBarArea
-        needs_redock = True
-        if hasattr(browser, "toolBarArea"):
-            current_area = browser.toolBarArea(tb)
-            is_floating = bool(tb.isFloating()) if hasattr(tb, "isFloating") else False
-            needs_redock = (current_area != top_area) or is_floating
-        if needs_redock and hasattr(browser, "addToolBar"):
-            browser.addToolBar(top_area, tb)
-            return True
-        return False
 
     def post_restore_reconcile(self) -> None:
         browser = self._browser()
         if browser is None or self.toolbar is None or is_qt_deleted(self.toolbar) or self._cleaned_up:
             return
         self._connect_selection_signals(browser)
+        # Re-attempt safe-area hookup now that browser.windowHandle() exists after show().
+        self._connect_safe_area_signals(browser)
         self.rebuild(force=False)
-        redocked = self._reconcile_top_dock_placement(browser)
+        profile_cfg = _CURRENT_CONFIG["profiles"][self._active_profile]
+        redocked = self._apply_dock_area(browser, str(profile_cfg.get("placement", "top")))
         if not self._user_toggled_after_show:
-            profile_cfg = _CURRENT_CONFIG["profiles"][self._active_profile]
             self._user_visible = bool(profile_cfg.get("visible_by_default", True))
-            self.toolbar.setVisible(self._user_visible)
+            self._apply_effective_visibility()
         elif redocked and self._user_visible is not None:
-            self.toolbar.setVisible(self._user_visible)
+            self._apply_effective_visibility()
+        self._apply_safe_area_padding()
+        self._apply_conditional_scroll(browser)
         self.view_cycle.reconcile(browser)
         self.refresh_all_states()
 
@@ -455,8 +1057,9 @@ class BrowserToolbarController:
         if self.toolbar is None or self._cleaned_up:
             return
         self._user_toggled_after_show = True
-        self._user_visible = not bool(self.toolbar.isVisible())
-        self.toolbar.setVisible(self._user_visible)
+        current_user_vis = True if self._user_visible is None else bool(self._user_visible)
+        self._user_visible = not current_user_vis
+        self._apply_effective_visibility()
 
     def _disconnect_native_signals(self) -> None:
         self._watch_preview(None)
@@ -466,13 +1069,6 @@ class BrowserToolbarController:
             except Exception:
                 pass
         self._native_connections.clear()
-
-    def _dispose_toolbar_items(self) -> None:
-        dispose_toolbar_items(self.toolbar, self._owned_items, is_deleted=is_qt_deleted)
-        self._proxies.clear()
-        self._menu_proxy_ids.clear()
-        self._dropdowns.clear()
-        self._proxy_enabled.clear()
 
     def rebuild(self, *, force: bool = False) -> None:
         browser = self._browser()
@@ -502,6 +1098,7 @@ class BrowserToolbarController:
         try:
             self._disconnect_native_signals()
             self._dispose_toolbar_items()
+            self._teardown_scroll_area()
             self._active_profile = active_profile
             self._last_signature = sig
 
@@ -509,80 +1106,121 @@ class BrowserToolbarController:
             tb.clear()
             density = str(profile_cfg.get("density", "full_labels"))
             size_preset = str(profile_cfg.get("size_preset", "medium"))
-            selection_dimming = bool(profile_cfg.get("selection_dimming", True))
-            icon_pt = effective_icon_size_pt(density, size_preset)
-            tb.setIconSize(QSize(icon_pt, icon_pt))
-            if density == "compact":
-                tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-            else:
-                tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
-            tb.setStyleSheet(
-                build_toolbar_qss(
-                    night_mode=night_mode,
-                    density=density,
-                    size_preset=size_preset,
-                    selection_dimming=selection_dimming,
+            placement = str(profile_cfg.get("placement", "top"))
+            left, _top, right, _bottom = query_safe_area_margins(browser)
+            raw_w = self._current_browser_width(browser)
+            usable_w = usable_viewport_width(raw_w, left, right)
+
+            if usable_w > 0 and hasattr(tb, "sizeHint"):
+                # Measure on an unattached toolbar so QMainWindow is never inflated to full content width.
+                candidate = QToolBar("Kioku Fastbar", None)
+                candidate.setObjectName(TOOLBAR_OBJECT_NAME)
+                candidate.setMovable(False)
+                candidate.setFloatable(False)
+                if hasattr(candidate, "setContentsMargins"):
+                    candidate.setContentsMargins(0, 0, 0, 0)
+                candidate_owned = OwnedToolbarItems()
+                cand_proxies, cand_dropdowns = self._populate_toolbar_widgets(
+                    candidate,
+                    browser,
+                    profile_cfg,
+                    night_mode,
+                    presence_map,
+                    flag_labels_map,
+                    candidate_owned,
                 )
-            )
+                content_w = measure_toolbar_content_width(candidate)
+                self._content_width_hint = content_w
 
-            slots = resolve_toolbar_slots(profile_cfg, presence_map, fallback_action_id="fastbar_settings")
-            override_labels = {f"flag_{i}": lbl for i, lbl in flag_labels_map.items()}
-            dis_color = theme_colors(night_mode)["fg_disabled"]
-            override_colors = {f"flag_{i}": (FLAG_SWATCH_COLORS[i], dis_color) for i in range(1, 8)}
+                if should_enable_scroll(content_w, usable_w):
+                    from aqt.qt import QScroller, QScrollerProperties  # type: ignore[import-not-found]
 
-            def _instant_popup(btn: Any) -> None:
-                if hasattr(btn, "setPopupMode"):
-                    btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+                    inner = candidate
+                    inner_h = 0
+                    if callable(getattr(inner, "sizeHint", None)):
+                        sh = inner.sizeHint()
+                        inner_h = int(sh.height()) if sh is not None and callable(getattr(sh, "height", None)) else 0
+                    if inner_h <= 0:
+                        inner_h = effective_toolbar_height_pt(density, size_preset)
 
-            def _no_focus(btn: Any) -> None:
-                if hasattr(btn, "setFocusPolicy"):
-                    btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                    sa = _create_horizontal_scroll_area(tb, inner_h)
+                    sa.setWidget(inner)
+                    # Top-level adjustSize() caps width at two thirds of the screen.
+                    # Size only the child, leaving the viewport free to shrink.
+                    inner.resize(inner.sizeHint().width() or content_w, inner_h)
+                    if hasattr(sa, "viewport"):
+                        try:
+                            vp = sa.viewport()
+                            QScroller.grabGesture(vp, QScroller.ScrollerGestureType.LeftMouseButtonGesture)
+                            scroller = QScroller.scroller(vp)
+                            props = scroller.scrollerProperties()
+                            props.setScrollMetric(
+                                QScrollerProperties.ScrollMetric.VerticalOvershootPolicy,
+                                QScrollerProperties.OvershootPolicy.OvershootAlwaysOff,
+                            )
+                            props.setScrollMetric(QScrollerProperties.ScrollMetric.DragStartDistance, 0.004)
+                            scroller.setScrollerProperties(props)
+                        except Exception as exc:
+                            logger.debug("Kioku Fastbar: QScroller setup skipped: %s", exc)
 
-            new_owned = OwnedToolbarItems()
-            self._owned_items = new_owned
-            self._proxies, self._dropdowns = populate_toolbar_slots(
-                tb,
-                slots,
-                browser=browser,
-                density=density,
-                size_preset=size_preset,
-                night_mode=night_mode,
-                icon_factory=_make_qta_icon,
-                action_factory=lambda parent, text: QAction(text, parent),
-                menu_factory=lambda parent: QMenu(parent),
-                on_trigger_action=self.trigger_action,
-                on_before_menu_show=lambda _gid: self.refresh_all_states(),
-                instant_popup_setter=_instant_popup,
-                no_focus_setter=_no_focus,
-                override_labels=override_labels,
-                override_colors=override_colors,
-                owned_items=new_owned,
-            )
-            self._menu_proxy_ids = {
-                mid for _group_act, member_ids in self._dropdowns.values() for mid in member_ids
-            }
+                    tb.setStyleSheet(build_scroll_wrapper_qss(night_mode=night_mode))
+                    tb.addWidget(sa)
+                    self._owned_items = candidate_owned
+                    self._items_owner_toolbar = inner
+                    self._proxies = cand_proxies
+                    self._dropdowns = cand_dropdowns
+                    self._menu_proxy_ids = {
+                        mid for _group_act, member_ids in self._dropdowns.values() for mid in member_ids
+                    }
+                    self._scroll_area = sa
+                    self._inner_toolbar = inner
+                    self._scroll_mode = True
+                else:
+                    dispose_toolbar_items(candidate, candidate_owned, is_deleted=is_qt_deleted)
+                    if hasattr(candidate, "deleteLater"):
+                        candidate.deleteLater()
+                    new_owned = OwnedToolbarItems()
+                    self._owned_items = new_owned
+                    self._items_owner_toolbar = tb
+                    self._proxies, self._dropdowns = self._populate_toolbar_widgets(
+                        tb,
+                        browser,
+                        profile_cfg,
+                        night_mode,
+                        presence_map,
+                        flag_labels_map,
+                        new_owned,
+                    )
+                    self._menu_proxy_ids = {
+                        mid for _group_act, member_ids in self._dropdowns.values() for mid in member_ids
+                    }
+                    self._scroll_mode = False
+            else:
+                self._content_width_hint = 0
+                new_owned = OwnedToolbarItems()
+                self._owned_items = new_owned
+                self._items_owner_toolbar = tb
+                self._proxies, self._dropdowns = self._populate_toolbar_widgets(
+                    tb,
+                    browser,
+                    profile_cfg,
+                    night_mode,
+                    presence_map,
+                    flag_labels_map,
+                    new_owned,
+                )
+                self._menu_proxy_ids = {
+                    mid for _group_act, member_ids in self._dropdowns.values() for mid in member_ids
+                }
+                self._scroll_mode = False
 
-            # Wire native_action.changed signals -> authoritative evaluator.
-            for aid in self._proxies:
-                native = resolve_native_action(browser, aid)
-                if native is not None and hasattr(native, "changed"):
-                    slot = lambda action_id=aid: self.sync_action_proxy(action_id)
-                    try:
-                        native.changed.connect(slot)
-                        self._native_connections.append((native.changed, slot))
-                    except Exception as exc:
-                        logger.warning("Kioku Fastbar: failed to connect native.changed for %s: %s", aid, exc)
+            self._connect_native_signals(browser)
 
-            # Connect form.menuFlag.menuAction().changed so flag enablement stays authoritative.
-            menu_flag = getattr(getattr(browser, "form", None), "menuFlag", None)
-            menu_flag_act = menu_flag.menuAction() if menu_flag is not None and hasattr(menu_flag, "menuAction") else None
-            if menu_flag_act is not None and hasattr(menu_flag_act, "changed"):
-                try:
-                    menu_flag_act.changed.connect(self._on_flag_menu_changed)
-                    self._native_connections.append((menu_flag_act.changed, self._on_flag_menu_changed))
-                except Exception as exc:
-                    logger.warning("Kioku Fastbar: failed to connect menuFlag.changed: %s", exc)
-
+            kb_auto = bool(profile_cfg.get("keyboard_auto_hide", False))
+            self._apply_dock_area(browser, placement)
+            if _KB_CONTROLLER is not None:
+                _KB_CONTROLLER.update_browser_policy(self._browser_id, active_profile, kb_auto)
+            self._apply_safe_area_padding()
             self.refresh_all_states()
         finally:
             self._rebuilding = False
@@ -741,8 +1379,21 @@ class BrowserToolbarController:
         self.delete_coordinator.begin_closing()
         browser = self._browser()
         self.delete_coordinator.restore_close_with_callback_wrapper(browser)
+        _ATTACHED_CONTROLLERS.pop(id(self), None)
+        _prune_attached_controllers()
+        if _KB_CONTROLLER is not None:
+            _KB_CONTROLLER.unregister_browser(self._browser_id)
+        for sig, slot in self._safe_area_connections:
+            try:
+                sig.disconnect(slot)
+            except (TypeError, RuntimeError) as exc:
+                logger.debug("Kioku Fastbar: safe-area signal disconnect skipped: %s", exc)
+        self._safe_area_connections.clear()
+        self._connected_safe_handles.clear()
+        self._connected_screens.clear()
         self._disconnect_native_signals()
         self._dispose_toolbar_items()
+        self._teardown_scroll_area()
         if self.toolbar is not None and not is_qt_deleted(self.toolbar):
             try:
                 self.toolbar.clear()
@@ -768,6 +1419,8 @@ class BrowserToolbarController:
             self._resize_timer = None
         if browser is not None:
             _CONTROLLERS.pop(browser, None)
+        if not _ATTACHED_CONTROLLERS:
+            _teardown_global_tracking()
 
 
 def _snapshot_browser_layout(browser: Any) -> Optional[tuple[bool, bool, list[int]]]:

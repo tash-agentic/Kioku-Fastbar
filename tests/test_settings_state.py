@@ -149,8 +149,8 @@ class TestPureSettingsHelpers(unittest.TestCase):
         slots = resolve_toolbar_slots(all_hidden["profiles"]["desktop"], {aid: True for aid in ACTION_IDS}, fallback_action_id="fastbar_settings")
         self.assertEqual(slots, [ButtonSlot("fastbar_settings")])
 
-    def test_pr3_hides_pr4_controls_boundary(self) -> None:
-        self.assertFalse(SHOW_PR4_CONTROLS)
+    def test_pr4_enables_bottom_and_keyboard_controls(self) -> None:
+        self.assertTrue(SHOW_PR4_CONTROLS)
 
 
 class TestSettingsControllerPersistenceB1(unittest.TestCase):
