@@ -646,6 +646,7 @@ class ForegroundWindowTracker:
         self._order: list[tuple[int, Callable[[], Any]]] = []
         self._destroyed_slots: dict[int, tuple[Callable[[], Any], Callable[..., None]]] = {}
         self._window_gen: dict[int, int] = {}
+        self._next_gen: int = 0
         self._listeners: list[Callable[[], None]] = []
         self._last_snapshot: tuple[int, ...] = ()
         self._notifying: bool = False
@@ -690,9 +691,9 @@ class ForegroundWindowTracker:
             return False
 
     def _bump_gen(self, wid: int) -> int:
-        g = self._window_gen.get(wid, 0) + 1
-        self._window_gen[wid] = g
-        return g
+        self._next_gen += 1
+        self._window_gen[wid] = self._next_gen
+        return self._next_gen
 
     def _current_ids(self) -> tuple[int, ...]:
         return tuple(wid for wid, _ref in self._order)
@@ -846,7 +847,7 @@ class ForegroundWindowTracker:
 
     def on_close_request(self, win: Any) -> None:
         """Close is a request only — keep current rank and schedule guarded post-event check."""
-        if win is None or _is_obj_deleted(win):
+        if not self._is_trackable(win):
             return
         wid = id(win)
         gen = self._bump_gen(wid)

@@ -127,13 +127,20 @@ class TestForegroundTrackerAndKeyboardB3(unittest.TestCase):
         self.assertTrue(kb.is_keyboard_hidden(id(b)))
         self.assertFalse(kb.is_keyboard_hidden(id(a)))
 
-        # Hide + re-show before queued check supersedes stale check!
+        # Close -> Hide -> Re-Show before queued check supersedes stale check!
         tracker.on_close_request(b)
-        tracker.promote(b)
+        b.setVisible(False)
+        tracker.on_hide(b)
+        self.assertIs(tracker.front(), a)
+        self.assertFalse(kb.is_keyboard_hidden(id(b)))
+        self.assertTrue(kb.is_keyboard_hidden(id(a)))
         b.setVisible(True)
+        tracker.promote(b)
         while queue:
             queue.pop(0)()
         self.assertIs(tracker.front(), b)
+        self.assertTrue(kb.is_keyboard_hidden(id(b)))
+        self.assertFalse(kb.is_keyboard_hidden(id(a)))
 
         # Actual Hide transfers ownership to A!
         b.setVisible(False)
@@ -141,6 +148,52 @@ class TestForegroundTrackerAndKeyboardB3(unittest.TestCase):
         self.assertIs(tracker.front(), a)
         self.assertFalse(kb.is_keyboard_hidden(id(b)))
         self.assertTrue(kb.is_keyboard_hidden(id(a)))
+
+    def test_close_hide_reshow_monotonic_generation_and_popup_close_ignored(self) -> None:
+        queue: list[Callable[[], None]] = []
+        tracker = ForegroundWindowTracker(schedule_fn=queue.append)
+        a = _FakeWindow("A")
+        b = _FakeWindow("B")
+        popup = _FakeWindow("Popup", wtype="Popup")
+        tooltip = _FakeWindow("ToolTip", wtype="ToolTip")
+        tracker.seed([a, b], active_window=b)
+
+        kb = KeyboardAutoHideController(tracker)
+        kb.set_state_getter(lambda: (None, None, None))
+        kb.register_browser(a, on_effective_change=lambda _h: None, active_profile="mobile", keyboard_auto_hide=True)
+        kb.register_browser(b, on_effective_change=lambda _h: None, active_profile="mobile", keyboard_auto_hide=True)
+        kb.set_app_foreground(True)
+        kb.set_im_visible(True)
+
+        # Popups and tooltips must never insert orphan keys or schedule close checks.
+        tracker.on_close_request(popup)
+        tracker.on_close_request(tooltip)
+        self.assertNotIn(id(popup), tracker._window_gen)
+        self.assertNotIn(id(tooltip), tracker._window_gen)
+        self.assertEqual(queue, [])
+
+        # Close -> Hide -> Re-Show (Show + WindowActivate): monotonic counter must NEVER
+        # reset or collide with the earlier close generation.
+        tracker.on_close_request(b)
+        close_gen = tracker._window_gen[id(b)]
+        b.setVisible(False)
+        tracker.on_hide(b)
+        self.assertNotIn(id(b), tracker._window_gen)
+        b.setVisible(True)
+        tracker.promote(b)  # Show
+        gen_after_show = tracker._window_gen[id(b)]
+        self.assertGreater(gen_after_show, close_gen)
+        tracker.promote(b)  # WindowActivate
+        gen_after_activate = tracker._window_gen[id(b)]
+        self.assertGreater(gen_after_activate, gen_after_show)
+
+        # Drain queued stale post-close check: b must remain frontmost and own keyboard hiding.
+        self.assertEqual(len(queue), 1)
+        while queue:
+            queue.pop(0)()
+        self.assertIs(tracker.front(), b)
+        self.assertTrue(kb.is_keyboard_hidden(id(b)))
+        self.assertFalse(kb.is_keyboard_hidden(id(a)))
 
     def test_non_browser_show_hide_destroy_without_focus_or_im_signal(self) -> None:
         tracker = ForegroundWindowTracker()
