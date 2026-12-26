@@ -9,7 +9,7 @@
 #   - schema_version: 2 Desktop/Mobile profiles with direct meta.json inspection,
 #     protection tiers, and single revision-checked save_config() write gate
 #   - Non-destructive read-only migration from legacy package 46611790
-#   - Guarded JSON Config Dialog consumed via setConfigAction (always returns True)
+#   - Touch-friendly FastbarSettingsDialog consumed via setConfigAction (always returns True)
 #   - Native theme_manager.night_mode & gui_hooks.theme_did_change reactivity
 #   - Hardened Delete Note lifecycle, ownership, and actual table-focus guards
 #   - Bundled complete GNU AGPL v3 and SIL OFL 1.1 license notices

@@ -43,6 +43,23 @@ SHOW_PR4_CONTROLS: bool = False
 TOUCH_MIN_HEIGHT_PT = 44
 
 
+def clear_layout_recursive(lay: Any) -> None:
+    """Recursively clear widgets AND nested sub-layouts to avoid overlapping/leaked rows."""
+    while lay.count():
+        item = lay.takeAt(0)
+        if item is None:
+            continue
+        sub = item.layout()
+        if sub is not None:
+            clear_layout_recursive(sub)
+            if hasattr(sub, "deleteLater"):
+                sub.deleteLater()
+        w = item.widget()
+        if w is not None:
+            w.setParent(None)
+            w.deleteLater()
+
+
 class SettingsDialogController:
     """Headless-testable controller backing ``FastbarSettingsDialog``."""
 
@@ -91,16 +108,23 @@ class SettingsDialogController:
         return mobile_width_warning(self.draft)
 
     def _sync_after_verified_write(self, res: SaveResult) -> None:
-        # Rebuild model and next expected revision together from disk re-inspection.
+        # Rebuild model and next expected revision coherently from one disk snapshot.
         fresh = inspect_current_state(self._addon_manager, self._addon_id)
+        if res.new_revision is None or fresh.revision != res.new_revision or fresh.tier != "writable":
+            self.classification = fresh
+            self.opened_revision = fresh.revision
+            self.source_revision = fresh.source_revision
+            self.last_conflict = True
+            self.last_message = "Configuration changed on disk immediately after write. Reload to review live state."
+            return
         self.classification = fresh
-        self.opened_revision = res.new_revision if res.new_revision is not None else fresh.revision
+        self.opened_revision = fresh.revision
         self.source_revision = fresh.source_revision
-        self.draft = copy.deepcopy(res.saved_config if res.saved_config is not None else fresh.config)
+        self.draft = copy.deepcopy(fresh.config)
         self.last_conflict = False
         self.last_message = res.message
-        if self._on_saved_config is not None and res.saved_config is not None:
-            self._on_saved_config(copy.deepcopy(res.saved_config))
+        if self._on_saved_config is not None:
+            self._on_saved_config(copy.deepcopy(fresh.config))
 
     def reload_from_disk(self) -> ConfigClassification:
         """Read-only reload discarding stale draft and refreshing expected revision."""
@@ -206,7 +230,6 @@ def open_settings_dialog(
         QDialogButtonBox,
         QHBoxLayout,
         QLabel,
-        QMessageBox,
         QPlainTextEdit,
         QPushButton,
         QScrollArea,
@@ -259,11 +282,7 @@ def open_settings_dialog(
     outer.addWidget(btn_box)
 
     def _clear_layout(lay: Any) -> None:
-        while lay.count():
-            item = lay.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.deleteLater()
+        clear_layout_recursive(lay)
 
     def _state_label(action_id: str, st: str) -> str:
         if st == "pinned":
@@ -288,6 +307,7 @@ def open_settings_dialog(
             banner.setStyleSheet("padding: 4px;")
 
         replace_btn.setVisible(ctrl.can_replace_protected)
+        replace_btn.setEnabled(ctrl.can_replace_protected and not ctrl.last_conflict)
         apply_btn.setEnabled(not ro and not ctrl.last_conflict)
         save_btn.setEnabled(not ro and not ctrl.last_conflict)
 
@@ -374,7 +394,9 @@ def open_settings_dialog(
             gc.addItem("Individual Buttons", "individual")
             gc.setCurrentIndex(0 if prof["group_modes"][gid] == "dropdown" else 1)
             gc.setEnabled(not ro)
-            gc.currentIndexChanged.connect(lambda _i, g=gid, c=gc: ctrl.update_group_mode(g, str(c.currentData())))
+            gc.currentIndexChanged.connect(
+                lambda _i, g=gid, c=gc: (ctrl.update_group_mode(g, str(c.currentData())), _refresh_ui())
+            )
             row.addWidget(gc)
             content.addLayout(row)
 
@@ -428,12 +450,18 @@ def open_settings_dialog(
             content.addLayout(row)
 
     def _on_replace_clicked() -> None:
-        if not ctrl.can_replace_protected:
+        if not ctrl.can_replace_protected or ctrl.last_conflict:
             return
         preview = QDialog(dlg)
         preview.setWindowTitle("Replace Protected Config?")
+        preview.resize(520, 420)
         pv_layout = QVBoxLayout(preview)
-        pv_layout.addWidget(QLabel("Current protected configuration (read-only):", preview))
+        pv_layout.addWidget(
+            QLabel(
+                "Current protected configuration (read-only). Replace it with clean v2 defaults?",
+                preview,
+            )
+        )
         ro_text = QPlainTextEdit(preview)
         ro_text.setReadOnly(True)
         ro_text.setPlainText(
@@ -442,15 +470,27 @@ def open_settings_dialog(
             else json.dumps(ctrl.classification.config, indent=2)
         )
         pv_layout.addWidget(ro_text, 1)
-        box = QMessageBox(preview)
-        box.setWindowTitle("Confirm Replacement")
-        box.setText("Replace this protected config with clean v2 defaults?")
-        box.setIcon(QMessageBox.Icon.Warning)
-        replace_action_btn = box.addButton("Replace with Defaults", QMessageBox.ButtonRole.DestructiveRole)
-        cancel_action_btn = box.addButton(QMessageBox.StandardButton.Cancel)
-        box.setDefaultButton(cancel_action_btn)
-        box.exec()
-        approved = box.clickedButton() is replace_action_btn
+        pv_buttons = QDialogButtonBox(preview)
+        replace_action_btn = pv_buttons.addButton(
+            "Replace with Defaults", QDialogButtonBox.ButtonRole.DestructiveRole
+        )
+        cancel_action_btn = pv_buttons.addButton(QDialogButtonBox.StandardButton.Cancel)
+        replace_action_btn.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
+        cancel_action_btn.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
+        cancel_action_btn.setDefault(True)
+        cancel_action_btn.setAutoDefault(True)
+        replace_action_btn.setDefault(False)
+        replace_action_btn.setAutoDefault(False)
+        pv_layout.addWidget(pv_buttons)
+
+        approved_holder = [False]
+        replace_action_btn.clicked.connect(lambda: (approved_holder.__setitem__(0, True), preview.accept()))
+        cancel_action_btn.clicked.connect(preview.reject)
+        try:
+            accepted = bool(preview.exec())
+        finally:
+            preview.deleteLater()
+        approved = accepted and approved_holder[0]
         conf = ctrl.make_replace_confirmation(approved=approved)
         res = ctrl.replace_protected_config(conf)
         status_label.setText(res.message)
