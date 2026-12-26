@@ -494,11 +494,18 @@ class ForegroundWindowTracker:
     def _is_trackable(self, win: Any) -> bool:
         if win is None or _is_obj_deleted(win):
             return False
+        is_win_fn = getattr(win, "isWindow", None)
+        if callable(is_win_fn):
+            try:
+                if not bool(is_win_fn()):
+                    return False
+            except (AttributeError, RuntimeError):
+                return False
         wtype_fn = getattr(win, "windowType", None)
         if callable(wtype_fn):
             wtype = wtype_fn()
             name = getattr(wtype, "name", None) or str(wtype)
-            if name in ("Popup", "ToolTip") or not any(t in name for t in self._allowed_types):
+            if name in ("Popup", "ToolTip") or name not in self._allowed_types:
                 return False
         return True
 
@@ -765,7 +772,12 @@ class KeyboardAutoHideController:
             self.unregister_browser(browser_id)
             return
         profile, enabled = self._profile_active.get(browser_id, ("desktop", False))
-        if profile != "mobile" or not enabled or not self._app_is_foreground or not bool(browser.isVisible()):
+        try:
+            b_visible = bool(browser.isVisible())
+        except (AttributeError, RuntimeError):
+            self.unregister_browser(browser_id)
+            return
+        if profile != "mobile" or not enabled or not self._app_is_foreground or not b_visible:
             self._set_hidden(browser_id, False)
             return
 

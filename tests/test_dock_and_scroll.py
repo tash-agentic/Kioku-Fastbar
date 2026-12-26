@@ -188,6 +188,101 @@ class TestForegroundTrackerAndKeyboardB3(unittest.TestCase):
         kb.cleanup()
         tracker.clear()
 
+    def test_delayed_safe_area_and_screen_signals_recalculate(self) -> None:
+        class _Sig:
+            def __init__(self) -> None:
+                self.slots: list[Callable[[], None]] = []
+            def connect(self, fn: Callable[[], None]) -> None:
+                self.slots.append(fn)
+            def emit(self) -> None:
+                for fn in list(self.slots):
+                    fn()
+
+        margins_holder = [(0, 0, 0, 0)]
+        safe_sig = _Sig()
+        orient_sig = _Sig()
+        geom_sig = _Sig()
+        b = _FakeWindow("browser", margins=(0, 0, 0, 0))
+        b.windowHandle = lambda: type(  # type: ignore[method-assign]
+            "H",
+            (),
+            {"safeAreaMargins": lambda _s: margins_holder[0], "safeAreaMarginsChanged": safe_sig},
+        )()
+        recorded: list[tuple[int, int, int, int]] = []
+
+        def _recalc() -> None:
+            recorded.append(query_safe_area_margins(b))
+
+        safe_sig.connect(_recalc)
+        orient_sig.connect(_recalc)
+        geom_sig.connect(_recalc)
+
+        margins_holder[0] = (0, 0, 0, 34)
+        safe_sig.emit()
+        margins_holder[0] = (20, 0, 20, 21)
+        orient_sig.emit()
+        margins_holder[0] = (0, 0, 0, 0)
+        geom_sig.emit()
+        self.assertEqual(recorded, [(0, 0, 0, 34), (20, 0, 20, 21), (0, 0, 0, 0)])
+
+    def test_stale_focus_fallthrough_dialog_close_rejection_hw_keyboard_and_multi_browser(self) -> None:
+        # 1. Stale Qt focus in closed/hidden window with active_window=None falls through to foreground_window.
+        closed_win = _FakeWindow("Closed", visible=False)
+        stale_focus = type("W", (), {"window": lambda _self: closed_win})()
+        fg = _FakeWindow("FrontBrowser", visible=True)
+        self.assertIs(resolve_keyboard_owner_window(stale_focus, None, None, fg, True), fg)
+
+        # 2. Dialog rejecting Close stays ranked ahead of Browser A even after queued check.
+        queue: list[Callable[[], None]] = []
+        tracker = ForegroundWindowTracker(schedule_fn=queue.append)
+        a = _FakeWindow("BrowserA")
+        a.isActiveWindow = lambda: False  # type: ignore[attr-defined]
+        b = _FakeWindow("BrowserB")
+        b.isActiveWindow = lambda: False  # type: ignore[attr-defined]
+        dlg = _FakeWindow("ConfirmDialog", wtype="Dialog")
+        tracker.seed([a, b], active_window=b)
+        kb = KeyboardAutoHideController(tracker)
+        kb.set_state_getter(lambda: (None, None, None))
+        kb.register_browser(a, on_effective_change=lambda _h: None, active_profile="mobile", keyboard_auto_hide=True)
+        kb.register_browser(b, on_effective_change=lambda _h: None, active_profile="mobile", keyboard_auto_hide=True)
+        kb.set_app_foreground(True)
+        # Initial open with keyboard hidden -> neither toolbar hidden.
+        kb.set_im_visible(False)
+        self.assertFalse(kb.is_keyboard_hidden(id(a)))
+        self.assertFalse(kb.is_keyboard_hidden(id(b)))
+        # Native editor keyboard opens while BOTH Browsers report isActiveWindow() == False -> only front B hides!
+        kb.set_im_visible(True)
+        self.assertFalse(kb.is_keyboard_hidden(id(a)))
+        self.assertTrue(kb.is_keyboard_hidden(id(b)))
+        # Dialog shown on top rejects Close -> stays frontmost, both Browsers visible.
+        tracker.promote(dlg)
+        self.assertFalse(kb.is_keyboard_hidden(id(b)))
+        tracker.on_close_request(dlg)
+        while queue:
+            queue.pop(0)()
+        self.assertIs(tracker.front(), dlg)
+        self.assertFalse(kb.is_keyboard_hidden(id(a)))
+        self.assertFalse(kb.is_keyboard_hidden(id(b)))
+        # SubWindow is excluded from tracking.
+        sub = _FakeWindow("Sub", wtype="SubWindow")
+        tracker.promote(sub)
+        self.assertIs(tracker.front(), dlg)
+        # Hardware keyboard / IM dismissal restores toolbar even when focus retained.
+        dlg.setVisible(False)
+        tracker.on_hide(dlg)
+        self.assertTrue(kb.is_keyboard_hidden(id(b)))
+        kb.set_im_visible(False)
+        self.assertFalse(kb.is_keyboard_hidden(id(b)))
+
+    def test_all_repo_python_files_compile_cleanly(self) -> None:
+        import py_compile
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[1]
+        for folder in ("src", "tools", "tests"):
+            for py_file in sorted((root / folder).rglob("*.py")):
+                py_compile.compile(str(py_file), doraise=True)
+
 
 if __name__ == "__main__":
     unittest.main()
