@@ -611,11 +611,14 @@ def _is_obj_deleted(obj: Any) -> bool:
     return bool(getattr(obj, "_sip_deleted", False))
 
 
-def _make_weak_ref(win: Any) -> Callable[[], Any]:
+def _make_weak_ref(
+    win: Any,
+    callback: Optional[Callable[[Any], None]] = None,
+) -> Callable[[], Any]:
     import weakref
 
     try:
-        return weakref.ref(win)
+        return weakref.ref(win, callback) if callback is not None else weakref.ref(win)
     except TypeError:
         return lambda: win
 
@@ -641,6 +644,7 @@ class ForegroundWindowTracker:
         self._schedule_fn = schedule_fn
         # Entries: list of (stable_id, weak_ref_callable) ordered bottom -> front.
         self._order: list[tuple[int, Callable[[], Any]]] = []
+        self._destroyed_slots: dict[int, tuple[Callable[[], Any], Callable[..., None]]] = {}
         self._window_gen: dict[int, int] = {}
         self._listeners: list[Callable[[], None]] = []
         self._last_snapshot: tuple[int, ...] = ()
@@ -693,6 +697,69 @@ class ForegroundWindowTracker:
     def _current_ids(self) -> tuple[int, ...]:
         return tuple(wid for wid, _ref in self._order)
 
+    def _disconnect_destroyed(self, wid: int) -> None:
+        entry = self._destroyed_slots.pop(wid, None)
+        if entry is None:
+            return
+        ref, slot = entry
+        w = ref()
+        if w is None or _is_obj_deleted(w):
+            return
+        try:
+            sig = getattr(w, "destroyed", None)
+            disconnect_fn = getattr(sig, "disconnect", None)
+            if callable(disconnect_fn):
+                disconnect_fn(slot)
+        except (RuntimeError, TypeError) as exc:
+            logger.debug("Kioku Fastbar: destroyed.disconnect skipped for %s: %s", wid, exc)
+
+    def _disconnect_all_destroyed(self) -> None:
+        for wid in list(self._destroyed_slots):
+            self._disconnect_destroyed(wid)
+
+    def _track_window(self, win: Any) -> tuple[int, Callable[[], Any]]:
+        import weakref
+
+        wid = id(win)
+        existing_ref: Optional[Callable[[], Any]] = None
+        for existing_wid, ref in self._order:
+            if existing_wid == wid:
+                if ref() is win:
+                    existing_ref = ref
+                break
+        if existing_ref is None:
+            self._disconnect_destroyed(wid)
+            tracker_ref = weakref.ref(self)
+
+            def _on_ref_dead(_dead_ref: Any) -> None:
+                tracker = tracker_ref()
+                if tracker is not None:
+                    tracker.on_destroyed(wid)
+
+            existing_ref = _make_weak_ref(win, _on_ref_dead)
+
+        slot_entry = self._destroyed_slots.get(wid)
+        if slot_entry is not None and slot_entry[0]() is not win:
+            self._disconnect_destroyed(wid)
+            slot_entry = None
+        if slot_entry is None:
+            try:
+                sig = getattr(win, "destroyed", None)
+                connect_fn = getattr(sig, "connect", None)
+                if callable(connect_fn):
+                    tracker_ref = weakref.ref(self)
+
+                    def _on_destroyed_signal(*_args: Any) -> None:
+                        tracker = tracker_ref()
+                        if tracker is not None:
+                            tracker.on_destroyed(wid)
+
+                    connect_fn(_on_destroyed_signal)
+                    self._destroyed_slots[wid] = (existing_ref, _on_destroyed_signal)
+            except (RuntimeError, TypeError) as exc:
+                logger.debug("Kioku Fastbar: destroyed.connect skipped for %s: %s", wid, exc)
+        return wid, existing_ref
+
     def _prune_unlocked(self) -> bool:
         new_order: list[tuple[int, Callable[[], Any]]] = []
         changed = False
@@ -703,6 +770,7 @@ class ForegroundWindowTracker:
             else:
                 changed = True
                 self._window_gen.pop(wid, None)
+                self._disconnect_destroyed(wid)
         self._order = new_order
         return changed
 
@@ -726,17 +794,23 @@ class ForegroundWindowTracker:
             self._notifying = False
 
     def seed(self, top_level_widgets: Any, active_window: Any = None) -> None:
+        self._disconnect_all_destroyed()
         self._order.clear()
         self._window_gen.clear()
+        seen: set[int] = set()
         for w in top_level_widgets:
             if self._is_trackable(w) and self._is_live_visible(w) and w is not active_window:
-                wid = id(w)
-                self._order.append((wid, _make_weak_ref(w)))
-                self._bump_gen(wid)
+                wid, ref = self._track_window(w)
+                if wid not in seen:
+                    seen.add(wid)
+                    self._order.append((wid, ref))
+                    self._bump_gen(wid)
         if active_window is not None and self._is_trackable(active_window) and self._is_live_visible(active_window):
-            wid = id(active_window)
-            self._order.append((wid, _make_weak_ref(active_window)))
-            self._bump_gen(wid)
+            wid, ref = self._track_window(active_window)
+            if wid not in seen:
+                seen.add(wid)
+                self._order.append((wid, ref))
+                self._bump_gen(wid)
         self._notify_if_changed()
 
     def promote(self, win: Any) -> None:
@@ -744,11 +818,11 @@ class ForegroundWindowTracker:
         if not self._is_trackable(win) or not self._is_live_visible(win):
             return
         self._prune_unlocked()
-        wid = id(win)
+        wid, ref = self._track_window(win)
         # Supersede any stale post-close check for this window.
         self._bump_gen(wid)
         self._order = [(i, r) for i, r in self._order if i != wid]
-        self._order.append((wid, _make_weak_ref(win)))
+        self._order.append((wid, ref))
         self._notify_if_changed()
 
     def on_focus_window_changed(self, win: Any, active_window: Any) -> None:
@@ -766,6 +840,7 @@ class ForegroundWindowTracker:
             return
         self._order = [(i, r) for i, r in self._order if i != wid]
         self._window_gen.pop(wid, None)
+        self._disconnect_destroyed(wid)
         self._prune_unlocked()
         self._notify_if_changed()
 
@@ -785,6 +860,7 @@ class ForegroundWindowTracker:
             if not self._is_live_visible(w):
                 self._order = [(i, r) for i, r in self._order if i != wid]
                 self._window_gen.pop(wid, None)
+                self._disconnect_destroyed(wid)
             self._prune_unlocked()
             self._notify_if_changed()
 
@@ -794,6 +870,7 @@ class ForegroundWindowTracker:
     def on_destroyed(self, win_id: int) -> None:
         self._order = [(i, r) for i, r in self._order if i != win_id]
         self._window_gen.pop(win_id, None)
+        self._disconnect_destroyed(win_id)
         self._prune_unlocked()
         self._notify_if_changed()
 
@@ -818,6 +895,7 @@ class ForegroundWindowTracker:
         return out
 
     def clear(self) -> None:
+        self._disconnect_all_destroyed()
         self._order.clear()
         self._window_gen.clear()
         self._listeners.clear()

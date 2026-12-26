@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import gc
 import unittest
+import weakref
 from typing import Any, Callable
 
 from src.toolbar import (
@@ -170,14 +171,80 @@ class TestForegroundTrackerAndKeyboardB3(unittest.TestCase):
         self.assertIs(tracker.front(), a)
         self.assertTrue(kb.is_keyboard_hidden(id(a)))
 
-        # Dead weakref lazy-pruning inside front() triggers recompute.
+        # Dead weakref death callback triggers recompute BEFORE any tracker.front() call.
         temp = _FakeWindow("TempDialog", wtype="Dialog")
+        temp_ref = weakref.ref(temp)
         tracker.promote(temp)
         self.assertFalse(kb.is_keyboard_hidden(id(a)))
         del temp
         gc.collect()
-        self.assertIs(tracker.front(), a)
+        self.assertIsNone(temp_ref())
         self.assertTrue(kb.is_keyboard_hidden(id(a)))
+        self.assertIs(tracker.front(), a)
+
+    def test_non_browser_destroyed_signal_and_gc_notify_before_front_and_disconnect_cleanly(self) -> None:
+        class _SignalWindow(_FakeWindow):
+            def __init__(self, name: str, *, visible: bool = True, wtype: str = "Dialog") -> None:
+                super().__init__(name, visible=visible, wtype=wtype)
+                self.destroyed = _Sig()
+
+        tracker = ForegroundWindowTracker()
+        a = _SignalWindow("BrowserA", wtype="Window")
+        non_browser = _SignalWindow("AddCards", wtype="Window")
+        tracker.seed([a], active_window=a)
+
+        kb = KeyboardAutoHideController(tracker)
+        kb.set_state_getter(lambda: (None, None, None))
+        kb.register_browser(a, on_effective_change=lambda _h: None, active_profile="mobile", keyboard_auto_hide=True)
+        kb.set_app_foreground(True)
+        kb.set_im_visible(True)
+        self.assertTrue(kb.is_keyboard_hidden(id(a)))
+        self.assertEqual(len(a.destroyed.slots), 1)
+
+        # (1) Promoting non_browser connects destroyed strictly once; emitting destroyed
+        # without any Hide event flips kb.is_keyboard_hidden(id(a)) back to True BEFORE front().
+        tracker.promote(non_browser)
+        tracker.promote(non_browser)
+        self.assertEqual(len(non_browser.destroyed.slots), 1)
+        self.assertFalse(kb.is_keyboard_hidden(id(a)))
+
+        non_browser.destroyed.emit()
+        self.assertTrue(kb.is_keyboard_hidden(id(a)))
+        self.assertEqual(len(non_browser.destroyed.slots), 0)
+        self.assertIs(tracker.front(), a)
+
+        # (2) & (4) No strong references retained even when a destroyed signal exists:
+        # weakref dies after del + gc.collect() and recomputes BEFORE any tracker.front() call.
+        temp = _SignalWindow("TempNonBrowser", wtype="Dialog")
+        temp_ref = weakref.ref(temp)
+        tracker.promote(temp)
+        self.assertEqual(len(temp.destroyed.slots), 1)
+        self.assertFalse(kb.is_keyboard_hidden(id(a)))
+        del temp
+        gc.collect()
+        self.assertIsNone(temp_ref())
+        self.assertTrue(kb.is_keyboard_hidden(id(a)))
+        self.assertIs(tracker.front(), a)
+
+        # on_hide disconnects destroyed cleanly.
+        other = _SignalWindow("OtherDialog", wtype="Dialog")
+        tracker.promote(other)
+        self.assertEqual(len(other.destroyed.slots), 1)
+        other.setVisible(False)
+        tracker.on_hide(other)
+        self.assertEqual(len(other.destroyed.slots), 0)
+
+        # (3) clear() disconnects tracked destroyed signals and tolerates already-deleted wrappers.
+        deleted_win = _SignalWindow("DeletedWin", wtype="Dialog")
+        tracker.promote(deleted_win)
+        self.assertEqual(len(deleted_win.destroyed.slots), 1)
+
+        def _boom_disconnect(_fn: Any) -> None:
+            raise RuntimeError("wrapped C/C++ object has been deleted")
+
+        deleted_win.destroyed.disconnect = _boom_disconnect  # type: ignore[method-assign]
+        tracker.clear()
+        self.assertEqual(len(a.destroyed.slots), 0)
 
     def test_modal_isolation_profile_switch_editable_fallback_and_cleanup(self) -> None:
         tracker = ForegroundWindowTracker()
