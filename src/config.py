@@ -286,6 +286,10 @@ def normalize_profile(raw_profile: Any, profile_name: ProfileName) -> dict[str, 
     for gid in GROUP_IDS:
         val = raw_gmodes.get(gid) if isinstance(raw_gmodes, dict) else None
         group_modes[gid] = val if isinstance(val, str) and val in VALID_GROUP_MODES else "dropdown"
+    if isinstance(raw_gmodes, dict):
+        for k, v in raw_gmodes.items():
+            if isinstance(k, str) and k not in GROUP_SPECS and isinstance(v, str):
+                group_modes[k] = v
     out["group_modes"] = group_modes
 
     # Order: deduplicate first-occurrence wins, preserve unknown strings, append missing canonical tokens.
@@ -308,6 +312,10 @@ def normalize_profile(raw_profile: Any, profile_name: ProfileName) -> dict[str, 
     for aid in ACTION_IDS:
         raw_val = raw_states.get(aid) if isinstance(raw_states, dict) else None
         item_states[aid] = normalize_item_state(aid, raw_val, profile_name)
+    if isinstance(raw_states, dict):
+        for k, v in raw_states.items():
+            if isinstance(k, str) and k not in ACTION_SPECS and isinstance(v, str):
+                item_states[k] = v
     out["item_states"] = item_states
     return out
 

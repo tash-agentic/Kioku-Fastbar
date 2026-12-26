@@ -3,13 +3,18 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
+import importlib
 import json
 import os
+import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
+from unittest import mock
 
 from src.config import (
     ACTION_IDS,
@@ -32,6 +37,7 @@ from src.config import (
     inspect_meta_file,
     load_startup_config,
     migrate_legacy_config,
+    normalize_config,
     parse_and_save_json_config,
     resolve_toolbar_slots,
     save_config,
@@ -46,12 +52,24 @@ CANONICAL_OFL_1_1_LF_SHA256 = "8eea8287e5876b539670cadb82e99f9a7afddec6f6730811b
 
 
 class FakeAddonManager:
-    def __init__(self, root: Path, *, before_write: Optional[Callable[[], None]] = None, raise_oserror: bool = False) -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        before_write: Optional[Callable[[], None]] = None,
+        raise_oserror: bool = False,
+        addon_id: str = PACKAGE_ID,
+    ) -> None:
         self.root = root
+        self.addon_id = addon_id
         self.write_calls: list[tuple[str, Any]] = []
+        self.get_config_calls: int = 0
         self._before_write = before_write
         self._raise_oserror = raise_oserror
         self._config_action: Optional[Callable[[], bool]] = None
+
+    def addonFromModule(self, _module: str) -> str:
+        return self.addon_id
 
     def addonsFolder(self, addon_id: str) -> str:
         return str(self.root / addon_id)
@@ -79,6 +97,7 @@ class FakeAddonManager:
 
     def getConfig(self, addon_id: str) -> Any:
         # Simulate Anki 26.09.4 addons.py:713-723 behavior on non-dict configs.
+        self.get_config_calls += 1
         meta_path = self.root / addon_id / "meta.json"
         if not meta_path.exists():
             return default_config()
@@ -114,6 +133,225 @@ def _write_meta(root: Path, addon_id: str, content: Any) -> Path:
     else:
         path.write_text(json.dumps(content, indent=2), encoding="utf-8")
     return path
+
+
+@contextmanager
+def _production_fastbar_env(
+    mgr: FakeAddonManager,
+    *,
+    on_dialog_exec: Optional[Callable[[dict[str, Any]], None]] = None,
+    dialog_init_error: Optional[Exception] = None,
+) -> Iterator[tuple[Any, list[dict[str, Any]]]]:
+    """Import real production ``src.fastbar`` with lightweight injected ``aqt`` fakes."""
+    opened_dialogs: list[dict[str, Any]] = []
+
+    class _FakeSignal:
+        def __init__(self) -> None:
+            self._slots: list[Callable[..., Any]] = []
+
+        def connect(self, fn: Callable[..., Any]) -> None:
+            self._slots.append(fn)
+
+        def disconnect(self, fn: Callable[..., Any]) -> None:
+            self._slots.remove(fn)
+
+        def emit(self, *args: Any) -> None:
+            for fn in list(self._slots):
+                fn(*args)
+
+    class _FakeButton:
+        def __init__(self, key: Any) -> None:
+            self.key = key
+            self.enabled = True
+            self.clicked = _FakeSignal()
+
+        def setEnabled(self, value: bool) -> None:
+            self.enabled = bool(value)
+
+        def isEnabled(self) -> bool:
+            return self.enabled
+
+        def click(self) -> None:
+            if self.enabled:
+                self.clicked.emit()
+
+    class _FakeLabel:
+        def __init__(self, *args: Any) -> None:
+            self.text = args[0] if args and isinstance(args[0], str) else ""
+            self.word_wrap = False
+            self.stylesheet = ""
+
+        def setWordWrap(self, value: bool) -> None:
+            self.word_wrap = bool(value)
+
+        def setText(self, text: str) -> None:
+            self.text = text
+
+        def setStyleSheet(self, qss: str) -> None:
+            self.stylesheet = qss
+
+    class _FakePlainTextEdit:
+        def __init__(self, _parent: Any = None) -> None:
+            self._text = ""
+            self._read_only = False
+
+        def setPlainText(self, text: str) -> None:
+            self._text = text
+
+        def toPlainText(self) -> str:
+            return self._text
+
+        def setReadOnly(self, value: bool) -> None:
+            self._read_only = bool(value)
+
+        def isReadOnly(self) -> bool:
+            return self._read_only
+
+    class _FakeButtonBox:
+        class ButtonRole:
+            ResetRole = "reset"
+
+        class StandardButton:
+            Save = "save"
+            Cancel = "cancel"
+
+        def __init__(self, _parent: Any = None) -> None:
+            self.buttons: dict[Any, _FakeButton] = {}
+
+        def addButton(self, first: Any, _role: Any = None) -> _FakeButton:
+            btn = _FakeButton(first)
+            self.buttons[first] = btn
+            return btn
+
+    class _FakeVBoxLayout:
+        def __init__(self, dlg: Any) -> None:
+            self.dlg = dlg
+            self.widgets: list[Any] = []
+            dlg._layout = self
+
+        def addWidget(self, widget: Any, _stretch: int = 0) -> None:
+            self.widgets.append(widget)
+
+    class _FakeDialog:
+        def __init__(self, parent: Any = None) -> None:
+            if dialog_init_error is not None:
+                raise dialog_init_error
+            self.parent = parent
+            self.title = ""
+            self.size = (0, 0)
+            self.accepted = False
+            self.rejected = False
+            self._layout: Optional[_FakeVBoxLayout] = None
+
+        def setWindowTitle(self, title: str) -> None:
+            self.title = title
+
+        def resize(self, w: int, h: int) -> None:
+            self.size = (w, h)
+
+        def accept(self) -> None:
+            self.accepted = True
+
+        def reject(self) -> None:
+            self.rejected = True
+
+        def exec(self) -> int:
+            widgets = self._layout.widgets if self._layout is not None else []
+            banner = widgets[0] if len(widgets) > 0 else None
+            status_label = widgets[1] if len(widgets) > 1 else None
+            editor = widgets[2] if len(widgets) > 2 else None
+            button_box = widgets[3] if len(widgets) > 3 else None
+            state = {
+                "dialog": self,
+                "banner": banner,
+                "status_label": status_label,
+                "editor": editor,
+                "restore_btn": button_box.buttons.get("Restore Defaults") if button_box else None,
+                "save_btn": button_box.buttons.get(_FakeButtonBox.StandardButton.Save) if button_box else None,
+                "cancel_btn": button_box.buttons.get(_FakeButtonBox.StandardButton.Cancel) if button_box else None,
+            }
+            opened_dialogs.append(state)
+            if on_dialog_exec is not None:
+                on_dialog_exec(state)
+            return 1 if self.accepted else 0
+
+    class _FakeObject:
+        def __init__(self, _parent: Any = None) -> None:
+            pass
+
+    aqt_mod = types.ModuleType("aqt")
+    aqt_mod.mw = types.SimpleNamespace(addonManager=mgr)  # type: ignore[attr-defined]
+    aqt_mod.gui_hooks = types.SimpleNamespace(  # type: ignore[attr-defined]
+        browser_menus_did_init=[],
+        browser_will_show=[],
+        browser_did_change_row=[],
+        undo_state_did_change=[],
+        operation_did_execute=[],
+        theme_did_change=[],
+        profile_will_close=[],
+    )
+
+    aqt_qt_mod = types.ModuleType("aqt.qt")
+    aqt_qt_mod.QAction = type("QAction", (_FakeObject,), {})  # type: ignore[attr-defined]
+    aqt_qt_mod.QApplication = type("QApplication", (), {"instance": staticmethod(lambda: None)})  # type: ignore[attr-defined]
+    aqt_qt_mod.QDialog = _FakeDialog  # type: ignore[attr-defined]
+    aqt_qt_mod.QDialogButtonBox = _FakeButtonBox  # type: ignore[attr-defined]
+    aqt_qt_mod.QEvent = types.SimpleNamespace(Type=types.SimpleNamespace(Close=1, Hide=2, WindowDeactivate=3, Show=4, Resize=5))  # type: ignore[attr-defined]
+    aqt_qt_mod.QLabel = _FakeLabel  # type: ignore[attr-defined]
+    aqt_qt_mod.QMenu = type("QMenu", (_FakeObject,), {})  # type: ignore[attr-defined]
+    aqt_qt_mod.QObject = _FakeObject  # type: ignore[attr-defined]
+    aqt_qt_mod.QPlainTextEdit = _FakePlainTextEdit  # type: ignore[attr-defined]
+    aqt_qt_mod.QSize = lambda w, h: (w, h)  # type: ignore[attr-defined]
+    aqt_qt_mod.QTimer = type("QTimer", (_FakeObject,), {"singleShot": staticmethod(lambda _ms, _cb: None)})  # type: ignore[attr-defined]
+    aqt_qt_mod.QToolBar = type("QToolBar", (_FakeObject,), {})  # type: ignore[attr-defined]
+    aqt_qt_mod.QToolButton = types.SimpleNamespace(ToolButtonPopupMode=types.SimpleNamespace(InstantPopup=2))  # type: ignore[attr-defined]
+    aqt_qt_mod.QVBoxLayout = _FakeVBoxLayout  # type: ignore[attr-defined]
+    aqt_qt_mod.Qt = types.SimpleNamespace(  # type: ignore[attr-defined]
+        ToolBarArea=types.SimpleNamespace(TopToolBarArea=1),
+        ToolButtonStyle=types.SimpleNamespace(ToolButtonIconOnly=0, ToolButtonTextUnderIcon=3),
+        FocusPolicy=types.SimpleNamespace(NoFocus=0),
+        ApplicationState=types.SimpleNamespace(ApplicationActive=4),
+    )
+
+    aqt_theme_mod = types.ModuleType("aqt.theme")
+    aqt_theme_mod.theme_manager = types.SimpleNamespace(night_mode=False)  # type: ignore[attr-defined]
+
+    aqt_utils_mod = types.ModuleType("aqt.utils")
+    aqt_utils_mod.tooltip = lambda *_a, **_kw: None  # type: ignore[attr-defined]
+
+    qta_mod = types.ModuleType("src.qtawesome")
+    qta_mod.icon = lambda *args, **kwargs: ("icon", args, kwargs)  # type: ignore[attr-defined]
+    qta_mod.reset_cache = lambda: None  # type: ignore[attr-defined]
+
+    import src as src_pkg
+
+    had_fastbar_attr = hasattr(src_pkg, "fastbar")
+    orig_fastbar_attr = getattr(src_pkg, "fastbar", None)
+    had_qta_attr = hasattr(src_pkg, "qtawesome")
+    orig_qta_attr = getattr(src_pkg, "qtawesome", None)
+
+    patched = {
+        "aqt": aqt_mod,
+        "aqt.qt": aqt_qt_mod,
+        "aqt.theme": aqt_theme_mod,
+        "aqt.utils": aqt_utils_mod,
+        "src.qtawesome": qta_mod,
+    }
+    with mock.patch.dict(sys.modules, patched):
+        sys.modules.pop("src.fastbar", None)
+        try:
+            fastbar_mod = importlib.import_module("src.fastbar")
+            yield fastbar_mod, opened_dialogs
+        finally:
+            sys.modules.pop("src.fastbar", None)
+            if had_fastbar_attr:
+                setattr(src_pkg, "fastbar", orig_fastbar_attr)
+            elif hasattr(src_pkg, "fastbar"):
+                delattr(src_pkg, "fastbar")
+            if had_qta_attr:
+                setattr(src_pkg, "qtawesome", orig_qta_attr)
+            elif hasattr(src_pkg, "qtawesome"):
+                delattr(src_pkg, "qtawesome")
 
 
 class TestSchemaAndManifest(unittest.TestCase):
@@ -270,32 +508,109 @@ class TestClassificationAndHostBoundariesS2(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             mgr = FakeAddonManager(root)
-            mgr.setConfigAction("kioku_fastbar", lambda: True)
-            # Raising in Anki getConfig():
-            for raising_val in (None, True, 42, "invalid", [1]):
-                _write_meta(root, PACKAGE_ID, {"config": raising_val})
-                outcome = mgr.invoke_tools_config(PACKAGE_ID)
-                self.assertTrue(outcome.startswith("host_error:"), f"val={raising_val!r} got {outcome}")
-                # Fastbar Browser recovery bypasses getConfig() and stays protected:
-                cls = inspect_current_state(mgr, PACKAGE_ID)
-                self.assertEqual((cls.tier, cls.reason), ("protected", "unrecognized_config"))
-            # Silently accepted by Anki getConfig():
-            for accepted_val in ([], "", [["schema_version", 2]]):
-                _write_meta(root, PACKAGE_ID, {"config": accepted_val})
-                self.assertEqual(mgr.invoke_tools_config(PACKAGE_ID), "callback_consumed")
-                cls = inspect_current_state(mgr, PACKAGE_ID)
-                self.assertEqual((cls.tier, cls.reason), ("protected", "unrecognized_config"))
+            with _production_fastbar_env(mgr, on_dialog_exec=lambda st: st["cancel_btn"].click()) as (fastbar, dialogs):
+                mgr.setConfigAction("kioku_fastbar", fastbar.on_addon_config_action)
+                # Raising in Anki getConfig():
+                for raising_val in (None, True, 42, "invalid", [1]):
+                    _write_meta(root, PACKAGE_ID, {"config": raising_val})
+                    outcome = mgr.invoke_tools_config(PACKAGE_ID)
+                    self.assertTrue(outcome.startswith("host_error:"), f"val={raising_val!r} got {outcome}")
+                    # Fastbar Browser recovery bypasses getConfig() and stays protected:
+                    before_calls = mgr.get_config_calls
+                    cls = inspect_current_state(mgr, PACKAGE_ID)
+                    self.assertEqual(mgr.get_config_calls, before_calls)
+                    self.assertEqual((cls.tier, cls.reason), ("protected", "unrecognized_config"))
+                # Silently accepted by Anki getConfig(): real callback runs read-only and never calls getConfig().
+                for accepted_val in ([], "", [["schema_version", 2]]):
+                    _write_meta(root, PACKAGE_ID, {"config": accepted_val})
+                    before_calls = mgr.get_config_calls
+                    self.assertEqual(mgr.invoke_tools_config(PACKAGE_ID), "callback_consumed")
+                    # Exactly 1 getConfig() call from Anki host, 0 from Fastbar callback.
+                    self.assertEqual(mgr.get_config_calls, before_calls + 1)
+                    self.assertTrue(dialogs[-1]["editor"].isReadOnly())
+                    self.assertFalse(dialogs[-1]["save_btn"].isEnabled())
+                    cls = inspect_current_state(mgr, PACKAGE_ID)
+                    self.assertEqual((cls.tier, cls.reason), ("protected", "unrecognized_config"))
+                self.assertEqual(mgr.write_calls, [])
 
     def test_callback_registration_boundaries(self) -> None:
+        # 1. Safe mode / disabled / pre-registration: no callback registered.
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             mgr = FakeAddonManager(root)
-            # Safe mode / disabled / pre-registration: no callback registered.
             self.assertEqual(mgr.invoke_tools_config(PACKAGE_ID), "host_builtin_editor")
-            # Once registered, always returns True on success, cancel, read-only, or handled error.
-            for return_path in ("success", "cancel", "read_only", "error"):
-                mgr.setConfigAction("kioku_fastbar", lambda _p=return_path: True)
+
+        # 2. Success path: production on_addon_config_action saves edited v2 JSON, returns True, never calls getConfig().
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            mgr = FakeAddonManager(root)
+
+            def _edit_and_save(st: dict[str, Any]) -> None:
+                self.assertFalse(st["editor"].isReadOnly())
+                self.assertTrue(st["save_btn"].isEnabled())
+                self.assertTrue(st["restore_btn"].isEnabled())
+                cfg = json.loads(st["editor"].toPlainText())
+                cfg["profile_mode"] = "mobile"
+                st["editor"].setPlainText(json.dumps(cfg, indent=2))
+                st["save_btn"].click()
+
+            with _production_fastbar_env(mgr, on_dialog_exec=_edit_and_save) as (fastbar, dialogs):
+                self.assertTrue(fastbar.on_addon_config_action())
+                self.assertEqual(mgr.get_config_calls, 0)
+                self.assertEqual(len(dialogs), 1)
+                self.assertTrue(dialogs[0]["dialog"].accepted)
+                self.assertEqual(len(mgr.write_calls), 1)
+                self.assertEqual(inspect_current_state(mgr, PACKAGE_ID).config["profile_mode"], "mobile")
+                # Also verify registered host invocation consumes the callback.
+                mgr.setConfigAction("kioku_fastbar", fastbar.on_addon_config_action)
                 self.assertEqual(mgr.invoke_tools_config(PACKAGE_ID), "callback_consumed")
+                self.assertEqual(mgr.get_config_calls, 1)  # Only host's pre-callback getConfig() call.
+
+        # 3. Cancel path: returns True, zero writes, zero getConfig() calls.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            mgr = FakeAddonManager(root)
+
+            def _edit_and_cancel(st: dict[str, Any]) -> None:
+                cfg = json.loads(st["editor"].toPlainText())
+                cfg["profile_mode"] = "desktop"
+                st["editor"].setPlainText(json.dumps(cfg, indent=2))
+                st["cancel_btn"].click()
+
+            with _production_fastbar_env(mgr, on_dialog_exec=_edit_and_cancel) as (fastbar, dialogs):
+                self.assertTrue(fastbar.on_addon_config_action())
+                self.assertEqual(mgr.get_config_calls, 0)
+                self.assertEqual(mgr.write_calls, [])
+                self.assertTrue(dialogs[0]["dialog"].rejected)
+
+        # 4. Read-only paths (hard_protected unreadable & protected future schema): returns True, read-only, zero writes/getConfig().
+        for meta_payload in (b"{not valid json", {"config": {"schema_version": 99}}):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                _write_meta(root, PACKAGE_ID, meta_payload)
+                mgr = FakeAddonManager(root)
+                with _production_fastbar_env(mgr, on_dialog_exec=lambda st: st["cancel_btn"].click()) as (fastbar, dialogs):
+                    self.assertTrue(fastbar.on_addon_config_action())
+                    self.assertEqual(mgr.get_config_calls, 0)
+                    self.assertEqual(mgr.write_calls, [])
+                    self.assertTrue(dialogs[0]["editor"].isReadOnly())
+                    self.assertFalse(dialogs[0]["save_btn"].isEnabled())
+                    self.assertFalse(dialogs[0]["restore_btn"].isEnabled())
+
+        # 5. Handled-error path: exception inside dialog creation is caught/logged, still returns True, never calls getConfig().
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            mgr = FakeAddonManager(root)
+            with _production_fastbar_env(mgr, dialog_init_error=RuntimeError("boom")) as (fastbar, dialogs):
+                with self.assertLogs("src.fastbar", level="WARNING") as logs:
+                    self.assertTrue(fastbar.on_addon_config_action())
+                self.assertTrue(any("boom" in msg for msg in logs.output))
+                self.assertEqual(mgr.get_config_calls, 0)
+                self.assertEqual(mgr.write_calls, [])
+                self.assertEqual(dialogs, [])
 
 
 class TestMigrationAndLayout(unittest.TestCase):
@@ -526,6 +841,66 @@ class TestStaleWriteGateB1(unittest.TestCase):
                 self.assertFalse(res.saved)
                 self.assertTrue(res.conflict)
                 self.assertEqual(mgr.write_calls, [])
+
+    def test_unknown_item_states_and_group_modes_round_trip_through_normalize_and_save(self) -> None:
+        raw = default_config()
+        desktop = raw["profiles"]["desktop"]
+        desktop["order"] = ["future_custom_action", "group_future", *desktop["order"]]
+        desktop["item_states"]["future_custom_action"] = "pinned"
+        desktop["item_states"]["plugin_extra_action"] = "more"
+        desktop["item_states"]["bad_non_str_state"] = 123  # type: ignore[assignment]
+        desktop["item_states"]["undo"] = "invalid_canonical_state"
+        desktop["group_modes"]["group_future"] = "individual"
+        desktop["group_modes"]["group_extra"] = "dropdown"
+        desktop["group_modes"]["bad_non_str_mode"] = None  # type: ignore[assignment]
+        desktop["group_modes"]["group_flags"] = "invalid_canonical_mode"
+
+        mobile = raw["profiles"]["mobile"]
+        mobile["item_states"]["future_mobile_action"] = "hidden"
+        mobile["group_modes"]["group_mobile_future"] = "individual"
+
+        normalized = normalize_config(raw)
+        nd = normalized["profiles"]["desktop"]
+        nm = normalized["profiles"]["mobile"]
+
+        # Unknown string keys/values preserved; non-string values safely ignored; canonical keys validated.
+        self.assertEqual(nd["order"][:2], ["future_custom_action", "group_future"])
+        self.assertEqual(nd["item_states"]["future_custom_action"], "pinned")
+        self.assertEqual(nd["item_states"]["plugin_extra_action"], "more")
+        self.assertNotIn("bad_non_str_state", nd["item_states"])
+        self.assertEqual(nd["item_states"]["undo"], "pinned")
+        self.assertEqual(nd["group_modes"]["group_future"], "individual")
+        self.assertEqual(nd["group_modes"]["group_extra"], "dropdown")
+        self.assertNotIn("bad_non_str_mode", nd["group_modes"])
+        self.assertEqual(nd["group_modes"]["group_flags"], "dropdown")
+        self.assertEqual(nm["item_states"]["future_mobile_action"], "hidden")
+        self.assertEqual(nm["group_modes"]["group_mobile_future"], "individual")
+
+        # Unknown keys/tokens are cleanly skipped during slot resolution.
+        presence = {aid: True for aid in PR1_BUILTIN_ACTION_IDS}
+        presence["future_custom_action"] = True
+        slots = resolve_toolbar_slots(nd, presence)
+        slot_ids = [s.action_id if isinstance(s, ButtonSlot) else s.group_id for s in slots]
+        self.assertNotIn("future_custom_action", slot_ids)
+        self.assertNotIn("group_future", slot_ids)
+        self.assertIn("undo", slot_ids)
+
+        # Round-trip through save_config() and re-inspection preserves unknown keys on disk.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            mgr = FakeAddonManager(root)
+            cls = inspect_current_state(mgr, PACKAGE_ID)
+            res = save_config(mgr, PACKAGE_ID, raw, expected=cls.revision, mode="normal")
+            self.assertTrue(res.saved, res.message)
+            reloaded = inspect_current_state(mgr, PACKAGE_ID).config
+            self.assertEqual(reloaded["profiles"]["desktop"]["order"][:2], ["future_custom_action", "group_future"])
+            self.assertEqual(reloaded["profiles"]["desktop"]["item_states"]["future_custom_action"], "pinned")
+            self.assertEqual(reloaded["profiles"]["desktop"]["item_states"]["plugin_extra_action"], "more")
+            self.assertEqual(reloaded["profiles"]["desktop"]["group_modes"]["group_future"], "individual")
+            self.assertEqual(reloaded["profiles"]["desktop"]["group_modes"]["group_extra"], "dropdown")
+            self.assertEqual(reloaded["profiles"]["mobile"]["item_states"]["future_mobile_action"], "hidden")
+            self.assertEqual(reloaded["profiles"]["mobile"]["group_modes"]["group_mobile_future"], "individual")
 
 
 if __name__ == "__main__":

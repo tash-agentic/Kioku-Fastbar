@@ -8,6 +8,7 @@ Zero ``!important`` QSS declarations. All slots attach via ``QToolBar.addAction`
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import json
 from typing import Any, Callable, Optional
 
@@ -138,6 +139,103 @@ def group_display_label(group_id: str, density: str) -> str:
     return spec.full_label
 
 
+@dataclass
+class OwnedToolbarItems:
+    """Tracks toolbar-created Qt actions, menus, and signal connections for explicit disposal."""
+
+    proxy_actions: list[Any] = field(default_factory=list)
+    group_actions: list[Any] = field(default_factory=list)
+    menus: list[Any] = field(default_factory=list)
+    connections: list[tuple[Any, Any]] = field(default_factory=list)
+
+
+def dispose_toolbar_items(
+    toolbar: Any,
+    owned_items: OwnedToolbarItems,
+    *,
+    is_deleted: Callable[[Any], bool] = lambda _obj: False,
+) -> None:
+    """Explicitly disconnect, detach, and schedule ``deleteLater()`` on replaced toolbar items."""
+    for sig, slot in list(owned_items.connections):
+        try:
+            sig.disconnect(slot)
+        except Exception:
+            pass
+    owned_items.connections.clear()
+
+    toolbar_alive = toolbar is not None and not is_deleted(toolbar)
+
+    for group_act in list(owned_items.group_actions):
+        if group_act is None or is_deleted(group_act):
+            continue
+        if toolbar_alive and hasattr(toolbar, "removeAction"):
+            try:
+                toolbar.removeAction(group_act)
+            except Exception:
+                pass
+        if hasattr(group_act, "setMenu"):
+            try:
+                group_act.setMenu(None)
+            except Exception:
+                pass
+
+    for menu in list(owned_items.menus):
+        if menu is None or is_deleted(menu):
+            continue
+        if hasattr(menu, "close"):
+            try:
+                menu.close()
+            except Exception:
+                pass
+        if hasattr(menu, "clear"):
+            try:
+                menu.clear()
+            except Exception:
+                pass
+        if hasattr(menu, "deleteLater"):
+            try:
+                menu.deleteLater()
+            except Exception:
+                pass
+
+    for act in list(owned_items.proxy_actions):
+        if act is None or is_deleted(act):
+            continue
+        if toolbar_alive and hasattr(toolbar, "removeAction"):
+            try:
+                toolbar.removeAction(act)
+            except Exception:
+                pass
+        if hasattr(act, "setParent"):
+            try:
+                act.setParent(None)
+            except Exception:
+                pass
+        if hasattr(act, "deleteLater"):
+            try:
+                act.deleteLater()
+            except Exception:
+                pass
+
+    for group_act in list(owned_items.group_actions):
+        if group_act is None or is_deleted(group_act):
+            continue
+        if hasattr(group_act, "setParent"):
+            try:
+                group_act.setParent(None)
+            except Exception:
+                pass
+        if hasattr(group_act, "deleteLater"):
+            try:
+                group_act.deleteLater()
+            except Exception:
+                pass
+
+    owned_items.proxy_actions.clear()
+    owned_items.group_actions.clear()
+    owned_items.menus.clear()
+
+
 def populate_toolbar_slots(
     toolbar: Any,
     slots: list[ToolbarSlot],
@@ -154,6 +252,7 @@ def populate_toolbar_slots(
     instant_popup_setter: Optional[Callable[[Any], None]] = None,
     no_focus_setter: Optional[Callable[[Any], None]] = None,
     override_labels: Optional[dict[str, str]] = None,
+    owned_items: Optional[OwnedToolbarItems] = None,
 ) -> tuple[dict[str, Any], dict[str, tuple[Any, tuple[str, ...]]]]:
     """Populate a QToolBar strictly via ``addAction`` (PR 1 compatible)."""
     colors = theme_colors(night_mode)
@@ -175,7 +274,11 @@ def populate_toolbar_slots(
         act.setToolTip(spec.full_label)
         if spec.icon:
             act.setIcon(icon_factory(spec.icon, fg, fg_dis))
-        act.triggered.connect(lambda _checked=False, aid=action_id: on_trigger_action(aid))
+        trigger_slot = lambda _checked=False, aid=action_id: on_trigger_action(aid)
+        act.triggered.connect(trigger_slot)
+        if owned_items is not None:
+            owned_items.proxy_actions.append(act)
+            owned_items.connections.append((act.triggered, trigger_slot))
         proxies[action_id] = act
         return act
 
@@ -194,10 +297,16 @@ def populate_toolbar_slots(
             if gspec.icon:
                 group_act.setIcon(icon_factory(gspec.icon, fg, fg_dis))
             menu = menu_factory(toolbar)
+            if owned_items is not None:
+                owned_items.group_actions.append(group_act)
+                owned_items.menus.append(menu)
             if hasattr(menu, "setObjectName"):
                 menu.setObjectName(f"kiokuFastbarMenu_{slot.group_id}")
             if on_before_menu_show is not None and hasattr(menu, "aboutToShow"):
-                menu.aboutToShow.connect(lambda gid=slot.group_id: on_before_menu_show(gid))
+                show_slot = lambda gid=slot.group_id: on_before_menu_show(gid)
+                menu.aboutToShow.connect(show_slot)
+                if owned_items is not None:
+                    owned_items.connections.append((menu.aboutToShow, show_slot))
             for mid in slot.member_ids:
                 mspec = ACTION_SPECS[mid]
                 child_act = _make_proxy(mid)

@@ -52,7 +52,6 @@ from aqt.qt import (  # type: ignore[import-not-found]
     QDialog,
     QDialogButtonBox,
     QEvent,
-    QGuiApplication,
     QLabel,
     QMenu,
     QObject,
@@ -92,8 +91,10 @@ from .config import (
 from .platform import detect_environment, resolve_profile
 from .toolbar import (
     SIZE_PRESET_ICON_PT,
+    OwnedToolbarItems,
     build_toolbar_qss,
     compute_render_signature,
+    dispose_toolbar_items,
     populate_toolbar_slots,
 )
 
@@ -285,6 +286,7 @@ class BrowserToolbarController:
         self._proxies: dict[str, Any] = {}
         self._dropdowns: dict[str, tuple[Any, tuple[str, ...]]] = {}
         self._proxy_enabled: dict[str, bool] = {}
+        self._owned_items: OwnedToolbarItems = OwnedToolbarItems()
         self._native_connections: list[tuple[Any, Any]] = []
         self._app_connections: list[tuple[Any, Any]] = []
         self._selection_connected: bool = False
@@ -313,13 +315,26 @@ class BrowserToolbarController:
 
         # Persistent app-level observers for B2 Delete cancellation (disconnected in cleanup).
         app = QApplication.instance()
-        if app is not None:
-            try:
-                sig = QGuiApplication.applicationStateChanged
-                sig.connect(self._on_app_state_changed)
-                self._app_connections.append((sig, self._on_app_state_changed))
-            except Exception as exc:
-                logger.warning("Kioku Fastbar: failed to connect applicationStateChanged: %s", exc)
+        if app is None:
+            logger.error(
+                "Kioku Fastbar: QApplication.instance() is None; cannot connect applicationStateChanged for Delete cancellation."
+            )
+        else:
+            app_state_sig = getattr(app, "applicationStateChanged", None)
+            if app_state_sig is None or not hasattr(app_state_sig, "connect"):
+                logger.error(
+                    "Kioku Fastbar: live QApplication instance has no bound applicationStateChanged signal; Delete cancellation observer not connected."
+                )
+            else:
+                try:
+                    app_state_sig.connect(self._on_app_state_changed)
+                    self._app_connections.append((app_state_sig, self._on_app_state_changed))
+                except Exception as exc:
+                    logger.error(
+                        "Kioku Fastbar: failed to connect app.applicationStateChanged: %s",
+                        exc,
+                        exc_info=True,
+                    )
             if hasattr(app, "focusChanged"):
                 try:
                     app.focusChanged.connect(self._on_focus_changed)
@@ -449,15 +464,38 @@ class BrowserToolbarController:
         env = detect_environment(available_width=width)
         return resolve_profile(_CURRENT_CONFIG.get("profile_mode", "auto"), env)
 
+    def _reconcile_top_dock_placement(self, browser: Any) -> bool:
+        """Reconcile PR 1 locked Top dock placement even if restoreState() moved or floated the toolbar."""
+        tb = self.toolbar
+        if tb is None or is_qt_deleted(tb) or browser is None or is_qt_deleted(browser):
+            return False
+        if hasattr(tb, "setMovable"):
+            tb.setMovable(False)
+        if hasattr(tb, "setFloatable"):
+            tb.setFloatable(False)
+        top_area = Qt.ToolBarArea.TopToolBarArea
+        needs_redock = True
+        if hasattr(browser, "toolBarArea"):
+            current_area = browser.toolBarArea(tb)
+            is_floating = bool(tb.isFloating()) if hasattr(tb, "isFloating") else False
+            needs_redock = (current_area != top_area) or is_floating
+        if needs_redock and hasattr(browser, "addToolBar"):
+            browser.addToolBar(top_area, tb)
+            return True
+        return False
+
     def post_restore_reconcile(self) -> None:
         browser = self._browser()
-        if browser is None or self.toolbar is None or self._cleaned_up:
+        if browser is None or self.toolbar is None or is_qt_deleted(self.toolbar) or self._cleaned_up:
             return
         self._connect_selection_signals(browser)
         self.rebuild(force=False)
+        redocked = self._reconcile_top_dock_placement(browser)
         if not self._user_toggled_after_show:
             profile_cfg = _CURRENT_CONFIG["profiles"][self._active_profile]
             self._user_visible = bool(profile_cfg.get("visible_by_default", True))
+            self.toolbar.setVisible(self._user_visible)
+        elif redocked and self._user_visible is not None:
             self.toolbar.setVisible(self._user_visible)
         self.refresh_all_states()
 
@@ -476,9 +514,15 @@ class BrowserToolbarController:
                 pass
         self._native_connections.clear()
 
+    def _dispose_toolbar_items(self) -> None:
+        dispose_toolbar_items(self.toolbar, self._owned_items, is_deleted=is_qt_deleted)
+        self._proxies.clear()
+        self._dropdowns.clear()
+        self._proxy_enabled.clear()
+
     def rebuild(self, *, force: bool = False) -> None:
         browser = self._browser()
-        if browser is None or self.toolbar is None or self._rebuilding or self._cleaned_up:
+        if browser is None or self.toolbar is None or is_qt_deleted(self.toolbar) or self._rebuilding or self._cleaned_up:
             return
         if bool(getattr(browser, "_closeEventHasCleanedUp", False)):
             return
@@ -499,6 +543,7 @@ class BrowserToolbarController:
         self._rebuilding = True
         try:
             self._disconnect_native_signals()
+            self._dispose_toolbar_items()
             self._active_profile = active_profile
             self._last_signature = sig
 
@@ -532,6 +577,8 @@ class BrowserToolbarController:
                 if hasattr(btn, "setFocusPolicy"):
                     btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
+            new_owned = OwnedToolbarItems()
+            self._owned_items = new_owned
             self._proxies, self._dropdowns = populate_toolbar_slots(
                 tb,
                 slots,
@@ -546,6 +593,7 @@ class BrowserToolbarController:
                 on_before_menu_show=lambda _gid: self.refresh_all_dropdowns(),
                 instant_popup_setter=_instant_popup,
                 no_focus_setter=_no_focus,
+                owned_items=new_owned,
             )
 
             # Wire native_action.changed signals -> authoritative evaluator.
@@ -653,6 +701,12 @@ class BrowserToolbarController:
         browser = self._browser()
         self.delete_coordinator.restore_close_with_callback_wrapper(browser)
         self._disconnect_native_signals()
+        self._dispose_toolbar_items()
+        if self.toolbar is not None and not is_qt_deleted(self.toolbar):
+            try:
+                self.toolbar.clear()
+            except Exception:
+                pass
         for sig, slot in self._app_connections:
             try:
                 sig.disconnect(slot)

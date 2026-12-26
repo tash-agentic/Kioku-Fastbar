@@ -3,8 +3,13 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import importlib
+import sys
+import types
 import unittest
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
+from unittest import mock
 
 from src.actions import (
     DeleteCoordinator,
@@ -773,6 +778,582 @@ class TestCorePredicatesAndToolbar(unittest.TestCase):
         self.assertEqual(len(nofocus_btns), 2)
         self.assertIn("group_more", dropdowns)
         self.assertEqual(proxies["select_all"].text, "Select All")
+
+
+class _ControllerSignal:
+    def __init__(self, *, fail_connect: Optional[Exception] = None) -> None:
+        self.slots: list[Callable[..., Any]] = []
+        self.connect_calls: int = 0
+        self.disconnect_calls: int = 0
+        self._fail_connect = fail_connect
+
+    def connect(self, fn: Callable[..., Any]) -> None:
+        self.connect_calls += 1
+        if self._fail_connect is not None:
+            raise self._fail_connect
+        self.slots.append(fn)
+
+    def disconnect(self, fn: Callable[..., Any]) -> None:
+        self.disconnect_calls += 1
+        self.slots.remove(fn)
+
+    def emit(self, *args: Any) -> None:
+        for fn in list(self.slots):
+            fn(*args)
+
+
+class _UnboundPyQtSignalDescriptor:
+    """Models PyQt6's unbound pyqtSignal descriptor on a class vs bound signal on an instance."""
+
+    def __init__(self, attr_name: str) -> None:
+        self._attr_name = attr_name
+
+    def __get__(self, instance: Any, owner: Any = None) -> Any:
+        if instance is None:
+            return self
+        return instance.__dict__[self._attr_name]
+
+
+@contextmanager
+def _controller_fastbar_env(
+    *,
+    app_instance_present: bool = True,
+    fail_app_state_connect: Optional[Exception] = None,
+) -> Iterator[dict[str, Any]]:
+    """Import real production ``src.fastbar`` with PyQt6-faithful ``aqt.qt`` fakes."""
+    ACTIVE = 4
+    INACTIVE = 2
+    TOP_AREA = 1
+    BOTTOM_AREA = 2
+    LEFT_AREA = 4
+
+    created_actions: list[Any] = []
+    created_menus: list[Any] = []
+    created_toolbars: list[Any] = []
+    single_shot_callbacks: list[Callable[[], None]] = []
+
+    class _FakeQObject:
+        def __init__(self, parent: Any = None) -> None:
+            self._parent = parent
+            self.delete_later_calls: int = 0
+
+        def setParent(self, parent: Any) -> None:
+            self._parent = parent
+
+        def parent(self) -> Any:
+            return self._parent
+
+        def deleteLater(self) -> None:
+            self.delete_later_calls += 1
+
+    class _FakeQAction(_FakeQObject):
+        def __init__(self, text: str = "", parent: Any = None) -> None:
+            super().__init__(parent)
+            self.text = text
+            self.triggered = _ControllerSignal()
+            self.changed = _ControllerSignal()
+            self._menu: Any = None
+            self.obj_name: str = ""
+            self.tooltip: str = ""
+            self.enabled: bool = True
+            self.checkable: bool = False
+            self.checked: bool = False
+            self.icon: Any = None
+            self.set_menu_calls: list[Any] = []
+            created_actions.append(self)
+
+        def setObjectName(self, name: str) -> None:
+            self.obj_name = name
+
+        def setToolTip(self, tip: str) -> None:
+            self.tooltip = tip
+
+        def setIcon(self, icon: Any) -> None:
+            self.icon = icon
+
+        def setMenu(self, menu: Any) -> None:
+            self._menu = menu
+            self.set_menu_calls.append(menu)
+
+        def menu(self) -> Any:
+            return self._menu
+
+        def setText(self, text: str) -> None:
+            self.text = text
+
+        def setEnabled(self, value: bool) -> None:
+            self.enabled = bool(value)
+
+        def isEnabled(self) -> bool:
+            return self.enabled
+
+        def setCheckable(self, value: bool) -> None:
+            self.checkable = bool(value)
+
+        def setChecked(self, value: bool) -> None:
+            self.checked = bool(value)
+
+    class _FakeQMenu(_FakeQObject):
+        def __init__(self, parent: Any = None) -> None:
+            super().__init__(parent)
+            self.actions: list[Any] = []
+            self.aboutToShow = _ControllerSignal()
+            self.obj_name: str = ""
+            self.closed: bool = False
+            self.cleared: bool = False
+            created_menus.append(self)
+
+        def setObjectName(self, name: str) -> None:
+            self.obj_name = name
+
+        def addAction(self, action: Any) -> None:
+            self.actions.append(action)
+
+        def close(self) -> None:
+            self.closed = True
+
+        def clear(self) -> None:
+            self.cleared = True
+            self.actions.clear()
+
+    class _FakeToolButton:
+        def __init__(self) -> None:
+            self.popup_mode: Any = None
+            self.focus_policy: Any = None
+
+        def setPopupMode(self, mode: Any) -> None:
+            self.popup_mode = mode
+
+        def setFocusPolicy(self, policy: Any) -> None:
+            self.focus_policy = policy
+
+    class _FakeQToolBar(_FakeQObject):
+        def __init__(self, title: str = "", parent: Any = None) -> None:
+            super().__init__(parent)
+            self.title = title
+            self.obj_name: str = ""
+            self.movable: bool = True
+            self.floatable: bool = True
+            self._floating: bool = False
+            self._visible: bool = True
+            self.actions: list[Any] = []
+            self.removed_actions: list[Any] = []
+            self._buttons: dict[int, _FakeToolButton] = {}
+            self.clear_calls: int = 0
+            created_toolbars.append(self)
+
+        def setObjectName(self, name: str) -> None:
+            self.obj_name = name
+
+        def setMovable(self, value: bool) -> None:
+            self.movable = bool(value)
+
+        def setFloatable(self, value: bool) -> None:
+            self.floatable = bool(value)
+
+        def isFloating(self) -> bool:
+            return self._floating
+
+        def setToolButtonStyle(self, _style: Any) -> None:
+            pass
+
+        def setIconSize(self, _size: Any) -> None:
+            pass
+
+        def setStyleSheet(self, _qss: str) -> None:
+            pass
+
+        def setVisible(self, value: bool) -> None:
+            self._visible = bool(value)
+
+        def isVisible(self) -> bool:
+            return self._visible
+
+        def addAction(self, action: Any) -> None:
+            self.actions.append(action)
+            self._buttons[id(action)] = _FakeToolButton()
+
+        def removeAction(self, action: Any) -> None:
+            self.removed_actions.append(action)
+            if action in self.actions:
+                self.actions.remove(action)
+
+        def clear(self) -> None:
+            self.clear_calls += 1
+            self.actions.clear()
+
+        def widgetForAction(self, action: Any) -> Any:
+            return self._buttons.get(id(action))
+
+    class _FakeQTimer(_FakeQObject):
+        def __init__(self, parent: Any = None) -> None:
+            super().__init__(parent)
+            self.timeout = _ControllerSignal()
+            self.running = False
+
+        def setSingleShot(self, _flag: bool) -> None:
+            pass
+
+        def setInterval(self, _ms: int) -> None:
+            pass
+
+        def start(self, _ms: int = 0) -> None:
+            self.running = True
+
+        def stop(self) -> None:
+            self.running = False
+
+        @staticmethod
+        def singleShot(_ms: int, cb: Callable[[], None]) -> None:
+            single_shot_callbacks.append(cb)
+
+    app_state_box: dict[str, Any] = {
+        "state": ACTIVE,
+        "active_window": None,
+        "active_modal": None,
+        "active_popup": None,
+        "focus_widget": None,
+    }
+
+    class _FakeQGuiApplication:
+        applicationStateChanged = _UnboundPyQtSignalDescriptor("_app_state_changed")
+
+        @staticmethod
+        def applicationState() -> int:
+            return app_state_box["state"]
+
+    class _FakeQApplication(_FakeQGuiApplication):
+        _inst: Any = None
+
+        def __init__(self) -> None:
+            self.__dict__["_app_state_changed"] = _ControllerSignal(fail_connect=fail_app_state_connect)
+            self.focusChanged = _ControllerSignal()
+            self.focusWindowChanged = _ControllerSignal()
+            self.aboutToQuit = _ControllerSignal()
+
+        @classmethod
+        def instance(cls) -> Any:
+            return cls._inst
+
+        @staticmethod
+        def activeWindow() -> Any:
+            return app_state_box["active_window"]
+
+        @staticmethod
+        def activeModalWidget() -> Any:
+            return app_state_box["active_modal"]
+
+        @staticmethod
+        def activePopupWidget() -> Any:
+            return app_state_box["active_popup"]
+
+        @staticmethod
+        def focusWidget() -> Any:
+            return app_state_box["focus_widget"]
+
+    app_inst = _FakeQApplication() if app_instance_present else None
+    _FakeQApplication._inst = app_inst
+
+    aqt_mod = types.ModuleType("aqt")
+    aqt_mod.mw = types.SimpleNamespace(addonManager=types.SimpleNamespace(addonFromModule=lambda _m: "kioku_fastbar"))  # type: ignore[attr-defined]
+    aqt_mod.gui_hooks = types.SimpleNamespace(  # type: ignore[attr-defined]
+        browser_menus_did_init=[],
+        browser_will_show=[],
+        browser_did_change_row=[],
+        undo_state_did_change=[],
+        operation_did_execute=[],
+        theme_did_change=[],
+        profile_will_close=[],
+    )
+
+    aqt_qt_mod = types.ModuleType("aqt.qt")
+    aqt_qt_mod.QAction = _FakeQAction  # type: ignore[attr-defined]
+    aqt_qt_mod.QApplication = _FakeQApplication  # type: ignore[attr-defined]
+    aqt_qt_mod.QGuiApplication = _FakeQGuiApplication  # type: ignore[attr-defined]
+    aqt_qt_mod.QDialog = _FakeQObject  # type: ignore[attr-defined]
+    aqt_qt_mod.QDialogButtonBox = types.SimpleNamespace(ButtonRole=types.SimpleNamespace(ResetRole=1), StandardButton=types.SimpleNamespace(Save=2, Cancel=3))  # type: ignore[attr-defined]
+    aqt_qt_mod.QEvent = types.SimpleNamespace(Type=types.SimpleNamespace(Close=1, Hide=2, WindowDeactivate=3, Show=4, Resize=5))  # type: ignore[attr-defined]
+    aqt_qt_mod.QLabel = _FakeQObject  # type: ignore[attr-defined]
+    aqt_qt_mod.QMenu = _FakeQMenu  # type: ignore[attr-defined]
+    aqt_qt_mod.QObject = _FakeQObject  # type: ignore[attr-defined]
+    aqt_qt_mod.QPlainTextEdit = _FakeQObject  # type: ignore[attr-defined]
+    aqt_qt_mod.QSize = lambda w, h: (w, h)  # type: ignore[attr-defined]
+    aqt_qt_mod.QTimer = _FakeQTimer  # type: ignore[attr-defined]
+    aqt_qt_mod.QToolBar = _FakeQToolBar  # type: ignore[attr-defined]
+    aqt_qt_mod.QToolButton = types.SimpleNamespace(ToolButtonPopupMode=types.SimpleNamespace(InstantPopup=2))  # type: ignore[attr-defined]
+    aqt_qt_mod.QVBoxLayout = _FakeQObject  # type: ignore[attr-defined]
+    aqt_qt_mod.Qt = types.SimpleNamespace(  # type: ignore[attr-defined]
+        ToolBarArea=types.SimpleNamespace(TopToolBarArea=TOP_AREA, BottomToolBarArea=BOTTOM_AREA, LeftToolBarArea=LEFT_AREA),
+        ToolButtonStyle=types.SimpleNamespace(ToolButtonIconOnly=0, ToolButtonTextUnderIcon=3),
+        FocusPolicy=types.SimpleNamespace(NoFocus=0),
+        FocusReason=types.SimpleNamespace(OtherFocusReason=7),
+        ApplicationState=types.SimpleNamespace(ApplicationActive=ACTIVE, ApplicationInactive=INACTIVE),
+    )
+
+    aqt_theme_mod = types.ModuleType("aqt.theme")
+    aqt_theme_mod.theme_manager = types.SimpleNamespace(night_mode=False)  # type: ignore[attr-defined]
+
+    aqt_utils_mod = types.ModuleType("aqt.utils")
+    aqt_utils_mod.tooltip = lambda *_a, **_kw: None  # type: ignore[attr-defined]
+
+    qta_mod = types.ModuleType("src.qtawesome")
+    qta_mod.icon = lambda *args, **kwargs: ("icon", args, kwargs)  # type: ignore[attr-defined]
+    qta_mod.reset_cache = lambda: None  # type: ignore[attr-defined]
+
+    import src as src_pkg
+
+    had_fastbar_attr = hasattr(src_pkg, "fastbar")
+    orig_fastbar_attr = getattr(src_pkg, "fastbar", None)
+    had_qta_attr = hasattr(src_pkg, "qtawesome")
+    orig_qta_attr = getattr(src_pkg, "qtawesome", None)
+
+    patched = {
+        "aqt": aqt_mod,
+        "aqt.qt": aqt_qt_mod,
+        "aqt.theme": aqt_theme_mod,
+        "aqt.utils": aqt_utils_mod,
+        "src.qtawesome": qta_mod,
+    }
+    with mock.patch.dict(sys.modules, patched):
+        sys.modules.pop("src.fastbar", None)
+        try:
+            fastbar_mod = importlib.import_module("src.fastbar")
+            yield {
+                "fastbar": fastbar_mod,
+                "app": app_inst,
+                "QGuiApplication": _FakeQGuiApplication,
+                "app_state_box": app_state_box,
+                "Qt": aqt_qt_mod.Qt,
+                "created_actions": created_actions,
+                "created_menus": created_menus,
+                "created_toolbars": created_toolbars,
+                "single_shot_callbacks": single_shot_callbacks,
+            }
+        finally:
+            sys.modules.pop("src.fastbar", None)
+            if had_fastbar_attr:
+                setattr(src_pkg, "fastbar", orig_fastbar_attr)
+            elif hasattr(src_pkg, "fastbar"):
+                delattr(src_pkg, "fastbar")
+            if had_qta_attr:
+                setattr(src_pkg, "qtawesome", orig_qta_attr)
+            elif hasattr(src_pkg, "qtawesome"):
+                delattr(src_pkg, "qtawesome")
+
+
+class _ControllerBrowser(FakeBrowser):
+    def __init__(self, *, editor: Any = None, nids: tuple[int, ...] = (101,), width: int = 1000) -> None:
+        super().__init__(editor=editor, nids=nids)
+        self._width = width
+        self.destroyed = _ControllerSignal()
+        self.event_filters: list[Any] = []
+        self.toolbar_areas: dict[Any, Any] = {}
+        self.add_toolbar_calls: list[tuple[Any, Any]] = []
+
+    def width(self) -> int:
+        return self._width
+
+    def installEventFilter(self, ef: Any) -> None:
+        self.event_filters.append(ef)
+
+    def removeEventFilter(self, ef: Any) -> None:
+        if ef in self.event_filters:
+            self.event_filters.remove(ef)
+
+    def addToolBar(self, area: Any, tb: Any) -> None:
+        self.add_toolbar_calls.append((area, tb))
+        self.toolbar_areas[tb] = area
+        if hasattr(tb, "_floating"):
+            tb._floating = False
+
+    def toolBarArea(self, tb: Any) -> Any:
+        return self.toolbar_areas.get(tb)
+
+
+class TestFastbarControllerFixes(unittest.TestCase):
+    def test_live_instance_application_state_changed_cancels_delete_and_cleans_up(self) -> None:
+        with _controller_fastbar_env() as env:
+            fastbar = env["fastbar"]
+            app = env["app"]
+            Qt = env["Qt"]
+            box = env["app_state_box"]
+
+            # Prove unbound class signal has no .connect (faithful PyQt6 behavior).
+            self.assertFalse(hasattr(env["QGuiApplication"].applicationStateChanged, "connect"))
+            self.assertTrue(hasattr(app.applicationStateChanged, "connect"))
+
+            editor = FakeClassicEditor()
+            browser = _ControllerBrowser(editor=editor, nids=(701,))
+            browser.table_view._has_focus = True
+            browser._focus_widget = browser.table_view
+            box["active_window"] = browser
+            box["focus_widget"] = browser.table_view
+
+            ctrl = fastbar.BrowserToolbarController(browser)
+            ctrl.attach()
+            self.assertEqual(len(app.applicationStateChanged.slots), 1)
+
+            # Trigger confirmed delete; background app mid-save via live app.applicationStateChanged.
+            gen_before = ctrl.delete_coordinator.generation
+            dialog_opened = False
+
+            def _dialog_factory(_b: Any, _n: int) -> FakeDialog:
+                nonlocal dialog_opened
+                dialog_opened = True
+                return FakeDialog(accept=True)
+
+            ctrl.delete_coordinator.trigger_delete(
+                browser,
+                confirm_delete=True,
+                dialog_factory=_dialog_factory,
+                show_tooltip=lambda _m: None,
+            )
+            self.assertEqual(ctrl.delete_coordinator.generation, gen_before + 1)
+
+            # Emit inactive -> active via live app.applicationStateChanged while save is pending.
+            box["state"] = Qt.ApplicationState.ApplicationInactive
+            app.applicationStateChanged.emit(Qt.ApplicationState.ApplicationInactive)
+            self.assertEqual(ctrl.delete_coordinator.generation, gen_before + 2)
+            box["state"] = Qt.ApplicationState.ApplicationActive
+            app.applicationStateChanged.emit(Qt.ApplicationState.ApplicationActive)
+            editor.flush()
+            self.assertFalse(dialog_opened)
+            self.assertEqual(browser.form.actionDelete.trigger_count, 0)
+
+            # Signal stays connected across rebuild and cancels during confirmation dialog.
+            ctrl.rebuild(force=True)
+            self.assertEqual(len(app.applicationStateChanged.slots), 1)
+
+            def _background_during_dialog(_d: FakeDialog) -> None:
+                box["state"] = Qt.ApplicationState.ApplicationInactive
+                app.applicationStateChanged.emit(Qt.ApplicationState.ApplicationInactive)
+
+            ctrl.delete_coordinator.trigger_delete(
+                browser,
+                confirm_delete=True,
+                dialog_factory=lambda _b, _n: FakeDialog(accept=True, on_exec=_background_during_dialog),
+                show_tooltip=lambda _m: None,
+            )
+            editor.flush()
+            self.assertEqual(browser.form.actionDelete.trigger_count, 0)
+
+            # Cleanup cleanly disconnects live app.applicationStateChanged.
+            ctrl.cleanup()
+            self.assertEqual(len(app.applicationStateChanged.slots), 0)
+            self.assertEqual(app.applicationStateChanged.disconnect_calls, 1)
+
+        # Failed connection on live instance logs clearly at ERROR level (never silently swallowed).
+        with _controller_fastbar_env(fail_app_state_connect=RuntimeError("signal connect failed")) as env:
+            fastbar = env["fastbar"]
+            browser = _ControllerBrowser()
+            ctrl = fastbar.BrowserToolbarController(browser)
+            with self.assertLogs("src.fastbar", level="ERROR") as logs:
+                ctrl.attach()
+            self.assertTrue(any("applicationStateChanged" in msg for msg in logs.output))
+            ctrl.cleanup()
+
+        # Missing QApplication.instance() also logs clearly at ERROR level.
+        with _controller_fastbar_env(app_instance_present=False) as env:
+            fastbar = env["fastbar"]
+            browser = _ControllerBrowser()
+            ctrl = fastbar.BrowserToolbarController(browser)
+            with self.assertLogs("src.fastbar", level="ERROR") as logs:
+                ctrl.attach()
+            self.assertTrue(any("applicationStateChanged" in msg for msg in logs.output))
+            ctrl.cleanup()
+
+    def test_rebuild_and_cleanup_detach_and_delete_later_obsolete_actions_and_menus(self) -> None:
+        with _controller_fastbar_env() as env:
+            fastbar = env["fastbar"]
+            browser = _ControllerBrowser()
+            ctrl = fastbar.BrowserToolbarController(browser)
+            ctrl.attach()
+
+            build1_proxies = list(ctrl._owned_items.proxy_actions)
+            build1_groups = list(ctrl._owned_items.group_actions)
+            build1_menus = list(ctrl._owned_items.menus)
+            self.assertGreater(len(build1_proxies), 0)
+            self.assertGreater(len(build1_groups), 0)
+            self.assertGreater(len(build1_menus), 0)
+            for obj in (*build1_proxies, *build1_groups, *build1_menus):
+                self.assertEqual(obj.delete_later_calls, 0)
+
+            # Rebuild must explicitly detach + deleteLater() all obsolete items from build #1.
+            ctrl.rebuild(force=True)
+            for act in build1_proxies:
+                self.assertEqual(act.delete_later_calls, 1)
+                self.assertIsNone(act.parent())
+                self.assertEqual(act.triggered.slots, [])
+            for gact in build1_groups:
+                self.assertEqual(gact.delete_later_calls, 1)
+                self.assertIsNone(gact.menu())
+                self.assertIsNone(gact.parent())
+                self.assertIn(gact, ctrl.toolbar.removed_actions)
+            for menu in build1_menus:
+                self.assertEqual(menu.delete_later_calls, 1)
+                self.assertTrue(menu.cleared)
+                self.assertTrue(menu.closed)
+                self.assertEqual(menu.aboutToShow.slots, [])
+
+            build2_proxies = list(ctrl._owned_items.proxy_actions)
+            build2_groups = list(ctrl._owned_items.group_actions)
+            build2_menus = list(ctrl._owned_items.menus)
+            self.assertTrue(set(map(id, build2_proxies)).isdisjoint(set(map(id, build1_proxies))))
+            self.assertTrue(set(map(id, build2_menus)).isdisjoint(set(map(id, build1_menus))))
+            for obj in (*build2_proxies, *build2_groups, *build2_menus):
+                self.assertEqual(obj.delete_later_calls, 0)
+
+            # Cleanup must detach + deleteLater() all live items from build #2.
+            ctrl.cleanup()
+            for obj in (*build2_proxies, *build2_groups, *build2_menus):
+                self.assertEqual(obj.delete_later_calls, 1)
+            self.assertEqual(ctrl._owned_items.proxy_actions, [])
+            self.assertEqual(ctrl._owned_items.group_actions, [])
+            self.assertEqual(ctrl._owned_items.menus, [])
+
+    def test_post_restore_reconcile_enforces_top_dock_even_when_rebuild_short_circuits(self) -> None:
+        with _controller_fastbar_env() as env:
+            fastbar = env["fastbar"]
+            Qt = env["Qt"]
+            browser = _ControllerBrowser()
+            ctrl = fastbar.BrowserToolbarController(browser)
+            ctrl.attach()
+
+            tb = ctrl.toolbar
+            self.assertEqual(browser.toolBarArea(tb), Qt.ToolBarArea.TopToolBarArea)
+            initial_actions = list(ctrl._owned_items.proxy_actions)
+            initial_add_calls = len(browser.add_toolbar_calls)
+
+            # Simulate Anki restoreState() moving toolbar to Bottom, floating it, and unlocking flags
+            # without changing anything in the render signature.
+            browser.toolbar_areas[tb] = Qt.ToolBarArea.BottomToolBarArea
+            tb._floating = True
+            tb.movable = True
+            tb.floatable = True
+            tb.setVisible(False)
+
+            ctrl.post_restore_reconcile()
+
+            # rebuild(force=False) short-circuited (no widget rebuild / no deleteLater), yet Top dock reconciled!
+            for act in initial_actions:
+                self.assertEqual(act.delete_later_calls, 0)
+            self.assertEqual(len(browser.add_toolbar_calls), initial_add_calls + 1)
+            self.assertEqual(browser.add_toolbar_calls[-1], (Qt.ToolBarArea.TopToolBarArea, tb))
+            self.assertEqual(browser.toolBarArea(tb), Qt.ToolBarArea.TopToolBarArea)
+            self.assertFalse(tb.isFloating())
+            self.assertFalse(tb.movable)
+            self.assertFalse(tb.floatable)
+            self.assertTrue(tb.isVisible())
+
+            # User explicitly hides toolbar after show; subsequent reconcile still fixes dock area without unhiding.
+            ctrl.toggle_visibility()
+            self.assertFalse(tb.isVisible())
+            browser.toolbar_areas[tb] = Qt.ToolBarArea.LeftToolBarArea
+            ctrl.post_restore_reconcile()
+            self.assertEqual(browser.toolBarArea(tb), Qt.ToolBarArea.TopToolBarArea)
+            self.assertFalse(tb.isVisible())
+
+            ctrl.cleanup()
 
 
 if __name__ == "__main__":
