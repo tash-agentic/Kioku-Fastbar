@@ -144,6 +144,11 @@ def _production_fastbar_env(
 ) -> Iterator[tuple[Any, list[dict[str, Any]]]]:
     """Import real production ``src.fastbar`` with lightweight injected ``aqt`` fakes."""
     opened_dialogs: list[dict[str, Any]] = []
+    widget_registry: dict[str, list[Any]] = {
+        "buttons": [],
+        "combos": [],
+        "labels": [],
+    }
 
     class _FakeSignal:
         def __init__(self) -> None:
@@ -159,11 +164,33 @@ def _production_fastbar_env(
             for fn in list(self._slots):
                 fn(*args)
 
-    class _FakeButton:
-        def __init__(self, key: Any) -> None:
-            self.key = key
+    class _FakeWidget:
+        def __init__(self, parent: Any = None) -> None:
+            self.parent = parent
+            self.children: list[_FakeWidget] = []
+            if isinstance(parent, _FakeWidget):
+                parent.children.append(self)
+            self._layout: Optional[Any] = None
             self.enabled = True
-            self.clicked = _FakeSignal()
+            self.visible = True
+            self.deleted = False
+            self.stylesheet = ""
+            self.min_width: Optional[int] = None
+            self.min_height: Optional[int] = None
+            self.fixed_width: Optional[int] = None
+            self.size_policy: Any = None
+            self.focused = False
+
+        def setParent(self, parent: Any) -> None:
+            self.parent = parent
+
+        def deleteLater(self) -> None:
+            if self.deleted:
+                return
+            self.deleted = True
+            for child in list(self.children):
+                if not child.deleted:
+                    child.deleteLater()
 
         def setEnabled(self, value: bool) -> None:
             self.enabled = bool(value)
@@ -171,15 +198,105 @@ def _production_fastbar_env(
         def isEnabled(self) -> bool:
             return self.enabled
 
+        def setVisible(self, value: bool) -> None:
+            self.visible = bool(value)
+
+        def setStyleSheet(self, qss: str) -> None:
+            self.stylesheet = qss
+
+        def setMinimumWidth(self, w: int) -> None:
+            self.min_width = w
+
+        def setMinimumHeight(self, h: int) -> None:
+            self.min_height = h
+
+        def setFixedWidth(self, w: int) -> None:
+            self.fixed_width = w
+            self.min_width = w
+
+        def setSizePolicy(self, h: Any, v: Any) -> None:
+            self.size_policy = (h, v)
+
+        def setFocus(self) -> None:
+            self.focused = True
+
+        def layout(self) -> Any:
+            return self._layout
+
+    class _FakeButton(_FakeWidget):
+        def __init__(self, key: Any, parent: Any = None) -> None:
+            super().__init__(parent)
+            self.key = key
+            self.text = str(key)
+            self.clicked = _FakeSignal()
+            self.is_default: Optional[bool] = None
+            self.auto_default: Optional[bool] = None
+            widget_registry["buttons"].append(self)
+
+        def setDefault(self, value: bool) -> None:
+            self.is_default = bool(value)
+
+        def setAutoDefault(self, value: bool) -> None:
+            self.auto_default = bool(value)
+
         def click(self) -> None:
             if self.enabled:
                 self.clicked.emit()
 
-    class _FakeLabel:
+    class _FakeCheckBox(_FakeWidget):
+        def __init__(self, text: str = "", parent: Any = None) -> None:
+            super().__init__(parent)
+            self.text = text
+            self.checked = False
+            self.toggled = _FakeSignal()
+
+        def setChecked(self, value: bool) -> None:
+            self.checked = bool(value)
+
+    class _FakeComboBox(_FakeWidget):
+        class SizeAdjustPolicy:
+            AdjustToMinimumContentsLengthWithIcon = "AdjustToMinimumContentsLengthWithIcon"
+
+        def __init__(self, parent: Any = None) -> None:
+            super().__init__(parent)
+            self.items: list[tuple[str, Any]] = []
+            self._idx = 0
+            self.currentIndexChanged = _FakeSignal()
+            self.size_adjust_policy: Any = None
+            self.min_contents_length: Optional[int] = None
+            widget_registry["combos"].append(self)
+
+        def addItem(self, text: str, data: Any = None) -> None:
+            self.items.append((text, data))
+
+        def findData(self, data: Any) -> int:
+            for idx, (_text, item_data) in enumerate(self.items):
+                if item_data == data:
+                    return idx
+            return -1
+
+        def setCurrentIndex(self, idx: int) -> None:
+            self._idx = idx
+
+        def currentData(self) -> Any:
+            return self.items[self._idx][1] if self.items else None
+
+        def setSizeAdjustPolicy(self, policy: Any) -> None:
+            self.size_adjust_policy = policy
+
+        def setMinimumContentsLength(self, n: int) -> None:
+            self.min_contents_length = n
+
+    class _FakeLabel(_FakeWidget):
         def __init__(self, *args: Any) -> None:
-            self.text = args[0] if args and isinstance(args[0], str) else ""
+            if args and isinstance(args[0], str):
+                super().__init__(args[1] if len(args) > 1 else None)
+                self.text = args[0]
+            else:
+                super().__init__(args[0] if args else None)
+                self.text = ""
             self.word_wrap = False
-            self.stylesheet = ""
+            widget_registry["labels"].append(self)
 
         def setWordWrap(self, value: bool) -> None:
             self.word_wrap = bool(value)
@@ -187,13 +304,15 @@ def _production_fastbar_env(
         def setText(self, text: str) -> None:
             self.text = text
 
-        def setStyleSheet(self, qss: str) -> None:
-            self.stylesheet = qss
+    class _FakePlainTextEdit(_FakeWidget):
+        class LineWrapMode:
+            WidgetWidth = "WidgetWidth"
 
-    class _FakePlainTextEdit:
-        def __init__(self, _parent: Any = None) -> None:
+        def __init__(self, parent: Any = None) -> None:
+            super().__init__(parent)
             self._text = ""
             self._read_only = False
+            self.line_wrap_mode: Any = None
 
         def setPlainText(self, text: str) -> None:
             self._text = text
@@ -206,6 +325,25 @@ def _production_fastbar_env(
 
         def isReadOnly(self) -> bool:
             return self._read_only
+
+        def setLineWrapMode(self, mode: Any) -> None:
+            self.line_wrap_mode = mode
+
+    class _FakeScrollArea(_FakeWidget):
+        def __init__(self, parent: Any = None) -> None:
+            super().__init__(parent)
+            self.widget_resizable = False
+            self.horizontal_policy: Any = None
+            self.content_widget: Any = None
+
+        def setWidgetResizable(self, value: bool) -> None:
+            self.widget_resizable = bool(value)
+
+        def setHorizontalScrollBarPolicy(self, policy: Any) -> None:
+            self.horizontal_policy = policy
+
+        def setWidget(self, widget: Any) -> None:
+            self.content_widget = widget
 
     class _FakeButtonBox:
         class ButtonRole:
@@ -223,25 +361,68 @@ def _production_fastbar_env(
             self.buttons[first] = btn
             return btn
 
-    class _FakeVBoxLayout:
-        def __init__(self, dlg: Any) -> None:
-            self.dlg = dlg
+    class _FakeLayoutItem:
+        def __init__(self, widget: Any = None, layout: Any = None) -> None:
+            self._widget = widget
+            self._layout = layout
+
+        def widget(self) -> Any:
+            return self._widget
+
+        def layout(self) -> Any:
+            return self._layout
+
+    class _FakeBaseLayout:
+        def __init__(self, parent: Any = None) -> None:
+            self.parent = parent
             self.widgets: list[Any] = []
-            dlg._layout = self
+            self.items: list[_FakeLayoutItem] = []
+            if parent is not None:
+                parent._layout = self
 
-        def addWidget(self, widget: Any, _stretch: int = 0) -> None:
+        def setContentsMargins(self, *_args: Any) -> None:
+            pass
+
+        def setSpacing(self, *_args: Any) -> None:
+            pass
+
+        def addWidget(self, widget: Any, *_args: Any) -> None:
             self.widgets.append(widget)
+            self.items.append(_FakeLayoutItem(widget=widget))
 
-    class _FakeDialog:
+        def addLayout(self, layout: Any, *_args: Any) -> None:
+            self.items.append(_FakeLayoutItem(layout=layout))
+
+        def addStretch(self, *_args: Any) -> None:
+            pass
+
+        def count(self) -> int:
+            return len(self.items)
+
+        def takeAt(self, idx: int) -> _FakeLayoutItem:
+            return self.items.pop(idx)
+
+        def deleteLater(self) -> None:
+            pass
+
+    class _FakeVBoxLayout(_FakeBaseLayout):
+        pass
+
+    class _FakeHBoxLayout(_FakeBaseLayout):
+        pass
+
+    class _FakeGridLayout(_FakeBaseLayout):
+        pass
+
+    class _FakeDialog(_FakeWidget):
         def __init__(self, parent: Any = None) -> None:
             if dialog_init_error is not None:
                 raise dialog_init_error
-            self.parent = parent
+            super().__init__(parent)
             self.title = ""
             self.size = (0, 0)
             self.accepted = False
             self.rejected = False
-            self._layout: Optional[_FakeVBoxLayout] = None
 
         def setWindowTitle(self, title: str) -> None:
             self.title = title
@@ -256,19 +437,28 @@ def _production_fastbar_env(
             self.rejected = True
 
         def exec(self) -> int:
+            active_btns = [b for b in widget_registry["buttons"] if not b.deleted]
+            active_combos = [c for c in widget_registry["combos"] if not c.deleted]
             widgets = self._layout.widgets if self._layout is not None else []
             banner = widgets[0] if len(widgets) > 0 else None
-            status_label = widgets[1] if len(widgets) > 1 else None
-            editor = widgets[2] if len(widgets) > 2 else None
-            button_box = widgets[3] if len(widgets) > 3 else None
+
+            def _find_btn(label: str) -> Optional[_FakeButton]:
+                return next((b for b in active_btns if b.text == label), None)
+
+            profile_mode_combo = next(
+                (c for c in active_combos if [d for _t, d in c.items] == ["auto", "desktop", "mobile"]),
+                None,
+            )
             state = {
                 "dialog": self,
                 "banner": banner,
-                "status_label": status_label,
-                "editor": editor,
-                "restore_btn": button_box.buttons.get("Restore Defaults") if button_box else None,
-                "save_btn": button_box.buttons.get(_FakeButtonBox.StandardButton.Save) if button_box else None,
-                "cancel_btn": button_box.buttons.get(_FakeButtonBox.StandardButton.Cancel) if button_box else None,
+                "save_btn": _find_btn("Save"),
+                "apply_btn": _find_btn("Apply"),
+                "reload_btn": _find_btn("Reload"),
+                "cancel_btn": _find_btn("Cancel"),
+                "reset_btn": _find_btn("Reset Profile to Defaults"),
+                "replace_btn": _find_btn("Replace Protected Config with Clean v2 Defaults..."),
+                "profile_mode_combo": profile_mode_combo,
             }
             opened_dialogs.append(state)
             if on_dialog_exec is not None:
@@ -293,24 +483,42 @@ def _production_fastbar_env(
 
     aqt_qt_mod = types.ModuleType("aqt.qt")
     aqt_qt_mod.QAction = type("QAction", (_FakeObject,), {})  # type: ignore[attr-defined]
-    aqt_qt_mod.QApplication = type("QApplication", (), {"instance": staticmethod(lambda: None)})  # type: ignore[attr-defined]
+    aqt_qt_mod.QApplication = type(  # type: ignore[attr-defined]
+        "QApplication",
+        (),
+        {
+            "instance": staticmethod(lambda: None),
+            "primaryScreen": staticmethod(lambda: None),
+        },
+    )
+    aqt_qt_mod.QCheckBox = _FakeCheckBox  # type: ignore[attr-defined]
+    aqt_qt_mod.QComboBox = _FakeComboBox  # type: ignore[attr-defined]
     aqt_qt_mod.QDialog = _FakeDialog  # type: ignore[attr-defined]
     aqt_qt_mod.QDialogButtonBox = _FakeButtonBox  # type: ignore[attr-defined]
     aqt_qt_mod.QEvent = types.SimpleNamespace(Type=types.SimpleNamespace(Close=1, Hide=2, WindowDeactivate=3, Show=4, Resize=5))  # type: ignore[attr-defined]
+    aqt_qt_mod.QGridLayout = _FakeGridLayout  # type: ignore[attr-defined]
+    aqt_qt_mod.QHBoxLayout = _FakeHBoxLayout  # type: ignore[attr-defined]
     aqt_qt_mod.QLabel = _FakeLabel  # type: ignore[attr-defined]
     aqt_qt_mod.QMenu = type("QMenu", (_FakeObject,), {})  # type: ignore[attr-defined]
     aqt_qt_mod.QObject = _FakeObject  # type: ignore[attr-defined]
     aqt_qt_mod.QPlainTextEdit = _FakePlainTextEdit  # type: ignore[attr-defined]
+    aqt_qt_mod.QPushButton = _FakeButton  # type: ignore[attr-defined]
+    aqt_qt_mod.QScrollArea = _FakeScrollArea  # type: ignore[attr-defined]
     aqt_qt_mod.QSize = lambda w, h: (w, h)  # type: ignore[attr-defined]
+    aqt_qt_mod.QSizePolicy = types.SimpleNamespace(  # type: ignore[attr-defined]
+        Policy=types.SimpleNamespace(Expanding="Expanding", Fixed="Fixed"),
+    )
     aqt_qt_mod.QTimer = type("QTimer", (_FakeObject,), {"singleShot": staticmethod(lambda _ms, _cb: None)})  # type: ignore[attr-defined]
     aqt_qt_mod.QToolBar = type("QToolBar", (_FakeObject,), {})  # type: ignore[attr-defined]
     aqt_qt_mod.QToolButton = types.SimpleNamespace(ToolButtonPopupMode=types.SimpleNamespace(InstantPopup=2))  # type: ignore[attr-defined]
     aqt_qt_mod.QVBoxLayout = _FakeVBoxLayout  # type: ignore[attr-defined]
+    aqt_qt_mod.QWidget = _FakeWidget  # type: ignore[attr-defined]
     aqt_qt_mod.Qt = types.SimpleNamespace(  # type: ignore[attr-defined]
         ToolBarArea=types.SimpleNamespace(TopToolBarArea=1),
         ToolButtonStyle=types.SimpleNamespace(ToolButtonIconOnly=0, ToolButtonTextUnderIcon=3),
         FocusPolicy=types.SimpleNamespace(NoFocus=0),
         ApplicationState=types.SimpleNamespace(ApplicationActive=4),
+        ScrollBarPolicy=types.SimpleNamespace(ScrollBarAlwaysOff="ScrollBarAlwaysOff"),
     )
 
     aqt_theme_mod = types.ModuleType("aqt.theme")
@@ -527,8 +735,10 @@ class TestClassificationAndHostBoundariesS2(unittest.TestCase):
                     self.assertEqual(mgr.invoke_tools_config(PACKAGE_ID), "callback_consumed")
                     # Exactly 1 getConfig() call from Anki host, 0 from Fastbar callback.
                     self.assertEqual(mgr.get_config_calls, before_calls + 1)
-                    self.assertTrue(dialogs[-1]["editor"].isReadOnly())
+                    self.assertIn("Read-only", dialogs[-1]["banner"].text)
                     self.assertFalse(dialogs[-1]["save_btn"].isEnabled())
+                    self.assertFalse(dialogs[-1]["apply_btn"].isEnabled())
+                    self.assertFalse(dialogs[-1]["profile_mode_combo"].isEnabled())
                     cls = inspect_current_state(mgr, PACKAGE_ID)
                     self.assertEqual((cls.tier, cls.reason), ("protected", "unrecognized_config"))
                 self.assertEqual(mgr.write_calls, [])
@@ -540,19 +750,20 @@ class TestClassificationAndHostBoundariesS2(unittest.TestCase):
             mgr = FakeAddonManager(root)
             self.assertEqual(mgr.invoke_tools_config(PACKAGE_ID), "host_builtin_editor")
 
-        # 2. Success path: production on_addon_config_action saves edited v2 JSON, returns True, never calls getConfig().
+        # 2. Success path: production on_addon_config_action saves via FastbarSettingsDialog, returns True, never calls getConfig().
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             _write_meta(root, PACKAGE_ID, {"config": default_config()})
             mgr = FakeAddonManager(root)
 
             def _edit_and_save(st: dict[str, Any]) -> None:
-                self.assertFalse(st["editor"].isReadOnly())
+                pm_combo = st["profile_mode_combo"]
+                self.assertTrue(pm_combo.isEnabled())
                 self.assertTrue(st["save_btn"].isEnabled())
-                self.assertTrue(st["restore_btn"].isEnabled())
-                cfg = json.loads(st["editor"].toPlainText())
-                cfg["profile_mode"] = "mobile"
-                st["editor"].setPlainText(json.dumps(cfg, indent=2))
+                self.assertTrue(st["apply_btn"].isEnabled())
+                self.assertTrue(st["reset_btn"].isEnabled())
+                pm_combo.setCurrentIndex(pm_combo.findData("mobile"))
+                pm_combo.currentIndexChanged.emit(pm_combo._idx)
                 st["save_btn"].click()
 
             with _production_fastbar_env(mgr, on_dialog_exec=_edit_and_save) as (fastbar, dialogs):
@@ -574,9 +785,9 @@ class TestClassificationAndHostBoundariesS2(unittest.TestCase):
             mgr = FakeAddonManager(root)
 
             def _edit_and_cancel(st: dict[str, Any]) -> None:
-                cfg = json.loads(st["editor"].toPlainText())
-                cfg["profile_mode"] = "desktop"
-                st["editor"].setPlainText(json.dumps(cfg, indent=2))
+                pm_combo = st["profile_mode_combo"]
+                pm_combo.setCurrentIndex(pm_combo.findData("desktop"))
+                pm_combo.currentIndexChanged.emit(pm_combo._idx)
                 st["cancel_btn"].click()
 
             with _production_fastbar_env(mgr, on_dialog_exec=_edit_and_cancel) as (fastbar, dialogs):
@@ -595,9 +806,11 @@ class TestClassificationAndHostBoundariesS2(unittest.TestCase):
                     self.assertTrue(fastbar.on_addon_config_action())
                     self.assertEqual(mgr.get_config_calls, 0)
                     self.assertEqual(mgr.write_calls, [])
-                    self.assertTrue(dialogs[0]["editor"].isReadOnly())
+                    self.assertIn("Read-only", dialogs[0]["banner"].text)
+                    self.assertFalse(dialogs[0]["profile_mode_combo"].isEnabled())
                     self.assertFalse(dialogs[0]["save_btn"].isEnabled())
-                    self.assertFalse(dialogs[0]["restore_btn"].isEnabled())
+                    self.assertFalse(dialogs[0]["apply_btn"].isEnabled())
+                    self.assertFalse(dialogs[0]["reset_btn"].isEnabled())
 
         # 5. Handled-error path: exception inside dialog creation is caught/logged, still returns True, never calls getConfig().
         with tempfile.TemporaryDirectory() as td:
