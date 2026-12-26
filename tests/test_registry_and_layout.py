@@ -785,6 +785,58 @@ def _pr2_fastbar_env(initial_flags: list[Any]) -> Iterator[dict[str, Any]]:
 
 
 class TestFlagLabelsRealHooksAndOverflowQSS(unittest.TestCase):
+    def test_native_flag_rename_without_override_updates_proxy_and_tooltip(self) -> None:
+        with _pr2_fastbar_env([]) as env:
+            fb = env["fastbar"]
+            browser = _HookBrowser()
+            fb._on_browser_will_show(browser)
+            ctrl = fb._CONTROLLERS[browser]
+            native = browser.form.actionRed_Flag
+            native._text = "&Review"
+            native.changed.emit()
+            proxy = ctrl._proxies["flag_1"]
+            self.assertEqual((proxy.text(), proxy.toolTip()), ("Review", "Review"))
+            native._text = ""
+            native.changed.emit()
+            self.assertEqual(proxy.text(), ACTION_SPECS["flag_1"].full_label)
+            env["flag_box"]["items"] = [types.SimpleNamespace(index=1, label="Exam")]
+            fb._on_flag_label_did_change()
+            native._text = "&Review"
+            native.changed.emit()
+            self.assertEqual(ctrl._proxies["flag_1"].text(), "Exam")
+            ctrl.cleanup()
+
+    def test_preview_external_close_and_card_menu_recompute_live_state(self) -> None:
+        with _pr2_fastbar_env([]) as env:
+            fb = env["fastbar"]
+            browser = _HookBrowser(width=390, n_sel=0, single_card=False)
+            dialog = types.SimpleNamespace(finished=_HookSignal())
+            browser._previewer = dialog
+            fb._on_browser_will_show(browser)
+            ctrl = fb._CONTROLLERS[browser]
+            proxy = ctrl._proxies["preview"]
+            self.assertTrue(proxy.checked)
+            self.assertTrue(proxy.isEnabled())
+            queue = env["single_shot_callbacks"]
+            queue.clear()
+            dialog.finished.emit(0)
+            browser._previewer = None
+            while queue:
+                queue.pop(0)()
+            self.assertFalse(proxy.checked)
+            self.assertFalse(proxy.isEnabled())
+            self.assertEqual(dialog.finished.slots, [])
+            menu = ctrl._dropdowns["group_card"][0].menu()
+            browser._previewer = dialog
+            menu.aboutToShow.emit()
+            self.assertTrue(proxy.checked)
+            self.assertTrue(proxy.isEnabled())
+            browser._previewer = None
+            menu.aboutToShow.emit()
+            self.assertFalse(proxy.checked)
+            self.assertFalse(proxy.isEnabled())
+            ctrl.cleanup()
+
     def test_get_flag_labels_reads_index_falls_back_to_number_rejects_bool_and_logs(self) -> None:
         # Anki 26.x Flag shape uses .index (no .number attribute)
         anki26_flags = [

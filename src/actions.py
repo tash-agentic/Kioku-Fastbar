@@ -181,16 +181,16 @@ def _menu_flag_enabled(browser: Any) -> bool:
         return False
 
 
-def get_flag_labels(mw_obj: Any = None) -> dict[int, str]:
-    """Read dynamic flag labels from ``mw.flags.all()`` with safe defaults."""
-    defaults = {
+def get_flag_labels(mw_obj: Any = None, *, include_defaults: bool = True) -> dict[int, str]:
+    """Omit fallback labels when a live native action can supply its own text."""
+    labels = {
         idx: ACTION_SPECS[f"flag_{idx}"].full_label
         for idx in range(1, 8)
-    }
+    } if include_defaults else {}
     flags_mgr = getattr(mw_obj, "flags", None) if mw_obj is not None else None
     all_fn = getattr(flags_mgr, "all", None) if flags_mgr is not None else None
     if not callable(all_fn):
-        return defaults
+        return labels
     try:
         for flag in all_fn():
             num = getattr(flag, "index", None)
@@ -198,10 +198,10 @@ def get_flag_labels(mw_obj: Any = None) -> dict[int, str]:
                 num = getattr(flag, "number", None)
             label = getattr(flag, "label", None)
             if is_exact_int(num) and 1 <= num <= 7 and isinstance(label, str) and label.strip():
-                defaults[num] = label.strip()
+                labels[num] = label.strip()
     except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
         logger.warning("Kioku Fastbar: failed to read dynamic flag labels from mw.flags.all(): %s", exc)
-    return defaults
+    return labels
 
 
 def has_valid_editor_content(browser: Any) -> bool:
@@ -319,7 +319,8 @@ def compute_action_state(
                             text = raw_text.replace("&", "").strip()
                     except (AttributeError, RuntimeError, TypeError) as exc:
                         logger.debug("Kioku Fastbar: failed reading flag %d text: %s", spec.flag_index, exc)
-        return ActionRuntimeState(enabled=enabled, checked=checked, checkable=checkable, tooltip=text or spec.full_label, text=text)
+        text = text or spec.full_label
+        return ActionRuntimeState(enabled=enabled, checked=checked, checkable=checkable, tooltip=text, text=text)
 
     # Clear Flag: computed predicate requires selection AND cached+live current card
     if action_id == "flag_clear":

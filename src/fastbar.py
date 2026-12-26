@@ -297,6 +297,7 @@ class BrowserToolbarController:
         self._proxies: dict[str, Any] = {}
         self._menu_proxy_ids: set[str] = set()
         self._flag_labels: dict[int, str] = {}
+        self._watched_preview: Any = None
         self._dropdowns: dict[str, tuple[Any, tuple[str, ...]]] = {}
         self._proxy_enabled: dict[str, bool] = {}
         self._owned_items: OwnedToolbarItems = OwnedToolbarItems()
@@ -443,15 +444,16 @@ class BrowserToolbarController:
             self.delete_coordinator.on_focus_changed(old, new, browser)
 
     def _on_focus_window_changed(self, _window: Any) -> None:
-        browser = self._browser()
+        browser = self._live_browser()
         if browser is not None:
             app = QApplication.instance()
             active = app.activeWindow() if app is not None and hasattr(app, "activeWindow") else None
             self.delete_coordinator.on_active_window_changed(active, browser)
+            self.sync_action_proxy("preview")
 
     def _on_selection_changed(self, *_args: Any) -> None:
         self.delete_coordinator.on_selection_or_row_changed()
-        browser = self._browser()
+        browser = self._live_browser()
         if browser is not None:
             self.view_cycle.reconcile(browser)
         self.refresh_all_states()
@@ -533,6 +535,7 @@ class BrowserToolbarController:
         self.toolbar.setVisible(self._user_visible)
 
     def _disconnect_native_signals(self) -> None:
+        self._watch_preview(None)
         for sig, slot in self._native_connections:
             try:
                 sig.disconnect(slot)
@@ -558,7 +561,7 @@ class BrowserToolbarController:
         profile_cfg = _CURRENT_CONFIG["profiles"][active_profile]
         night_mode = _is_night_mode()
         presence_map = compute_presence_map(browser, include_pr2=True)
-        flag_labels_map = get_flag_labels(mw)
+        flag_labels_map = get_flag_labels(mw, include_defaults=False)
         self._flag_labels = flag_labels_map
         flag_labels_sig = tuple(sorted(flag_labels_map.items()))
         sig = compute_render_signature(
@@ -624,7 +627,7 @@ class BrowserToolbarController:
                 action_factory=lambda parent, text: QAction(text, parent),
                 menu_factory=lambda parent: QMenu(parent),
                 on_trigger_action=self.trigger_action,
-                on_before_menu_show=lambda _gid: self.refresh_all_dropdowns(),
+                on_before_menu_show=lambda _gid: self.refresh_all_states(),
                 instant_popup_setter=_instant_popup,
                 no_focus_setter=_no_focus,
                 override_labels=override_labels,
@@ -665,7 +668,31 @@ class BrowserToolbarController:
             self.sync_action_proxy(f"flag_{i}")
         self.sync_action_proxy("flag_clear")
 
+    def _watch_preview(self, preview: Any) -> None:
+        if preview is self._watched_preview:
+            return
+        old, self._watched_preview = self._watched_preview, None
+        if old is not None and not is_qt_deleted(old):
+            try:
+                old.finished.disconnect(self._on_preview_finished)
+            except (RuntimeError, TypeError) as exc:
+                logger.debug("Kioku Fastbar: Preview already disconnected: %s", exc)
+        if preview is not None and not is_qt_deleted(preview) and hasattr(preview, "finished"):
+            preview.finished.connect(self._on_preview_finished)
+            self._watched_preview = preview
+
+    def _on_preview_finished(self, *_args: Any) -> None:
+        # Let Anki clear Browser._previewer before evaluating the action.
+        ref = weakref.ref(self)
+        def refresh() -> None:
+            ctrl = ref()
+            if ctrl is not None:
+                ctrl.sync_action_proxy("preview")
+        QTimer.singleShot(0, refresh)
+
     def _apply_proxy_state(self, action_id: str, proxy: Any, state: Any) -> None:
+        if action_id == "preview":
+            self._watch_preview(getattr(self._browser(), "_previewer", None))
         proxy.setEnabled(bool(state.enabled))
         proxy.setCheckable(bool(state.checkable))
         if state.checkable:
@@ -681,7 +708,7 @@ class BrowserToolbarController:
     def sync_action_proxy(self, action_id: str) -> None:
         if self._syncing_proxy or self._cleaned_up:
             return
-        browser = self._browser()
+        browser = self._live_browser()
         proxy = self._proxies.get(action_id)
         if browser is None or proxy is None or is_qt_deleted(proxy):
             return
@@ -887,7 +914,7 @@ def _on_browser_will_show(browser: Any) -> None:
 
 def _on_browser_did_change_row(browser: Any) -> None:
     ctrl = _CONTROLLERS.get(browser)
-    if ctrl is not None:
+    if ctrl is not None and ctrl._live_browser() is not None:
         ctrl.delete_coordinator.on_selection_or_row_changed()
         # Synchronous B4 reconciliation (no timers, no event pumping) before returning to Qt.
         ctrl.view_cycle.reconcile(browser)
