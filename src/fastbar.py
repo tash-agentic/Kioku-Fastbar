@@ -521,6 +521,7 @@ class _BrowserEventFilter(QObject):
         et_close = getattr(QEvent.Type, "Close", None)
         et_hide = getattr(QEvent.Type, "Hide", None)
         et_deact = getattr(QEvent.Type, "WindowDeactivate", None)
+        et_act = getattr(QEvent.Type, "WindowActivate", None)
         et_show = getattr(QEvent.Type, "Show", None)
         et_resize = getattr(QEvent.Type, "Resize", None)
         et_font = getattr(QEvent.Type, "FontChange", None)
@@ -535,6 +536,34 @@ class _BrowserEventFilter(QObject):
             return False
         if et_deact is not None and etype == et_deact:
             ctrl.delete_coordinator.on_window_deactivate(browser)
+            if _KB_CONTROLLER is not None and not ctrl._cleaned_up:
+                if not _KB_CONTROLLER.has_input_method():
+                    _KB_CONTROLLER.set_editable_focus(ctrl._browser_id, False)
+                _KB_CONTROLLER.recompute_for(ctrl._browser_id)
+            return False
+        if et_act is not None and etype == et_act:
+            if _KB_CONTROLLER is not None and not ctrl._cleaned_up:
+                if not _KB_CONTROLLER.has_input_method():
+                    app = QApplication.instance()
+                    fw = app.focusWidget() if app is not None and callable(getattr(app, "focusWidget", None)) else None
+                    if fw is not None and not is_qt_deleted(fw) and callable(getattr(fw, "window", None)):
+                        try:
+                            fw_win = fw.window()
+                        except (AttributeError, RuntimeError):
+                            fw_win = None
+                        if fw_win is browser:
+                            wa_ime = getattr(getattr(Qt, "WidgetAttribute", None), "WA_InputMethodEnabled", None)
+                            if is_editable_widget(fw, wa_input_method_enabled=wa_ime):
+                                initial_search = (not ctrl._first_show_done or ctrl._pending_search_focus) and (
+                                    is_browser_search_edit_widget(browser, fw)
+                                )
+                                ctrl._pending_search_focus = False
+                                _KB_CONTROLLER.set_editable_focus(
+                                    ctrl._browser_id,
+                                    True,
+                                    is_initial_setup_search=initial_search,
+                                )
+                _KB_CONTROLLER.recompute_for(ctrl._browser_id)
             return False
         if et_show is not None and etype == et_show:
             ctrl.on_browser_show()

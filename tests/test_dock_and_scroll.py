@@ -1350,6 +1350,101 @@ class TestPR13AuditRegressions(unittest.TestCase):
 
             ctrl.cleanup()
 
+    def test_browser_window_activate_and_deactivate_recompute_keyboard_ownership(self) -> None:
+        # (1) Genuine deactivation restores toolbar; (2) activation re-hides even when
+        # Browser is already frontmost in ForegroundWindowTracker; (3) native WKWebView
+        # 5-condition handoff on WindowDeactivate does NOT restore.
+        with _make_pr4_fastbar_env(content_width_box={"w": 320}, im_present=True, initial_im_visible=True) as env:
+            fb = env["fastbar"]
+            QEvent = env["QEvent"]
+            box = env["state_box"]
+            fb._CURRENT_CONFIG["profiles"]["mobile"]["keyboard_auto_hide"] = True
+
+            b = _PR4Browser(width=430)
+            other = _FakeWindow("OtherWindow", wtype="Window")
+            b_edit = type("QLineEdit", (), {"window": lambda _s: b, "parent": lambda _s: None})()
+            box["top_levels"] = [b]
+            box["active_window"] = b
+            box["focus_widget"] = b_edit
+
+            ctrl = fb.BrowserToolbarController(b)
+            ctrl.attach()
+            ef = b.event_filters[0]
+            self.assertTrue(ctrl._keyboard_hidden)
+            self.assertFalse(ctrl.toolbar.isVisible())
+
+            # Track that existing delete_coordinator.on_window_deactivate still runs.
+            deact_calls: list[Any] = []
+            orig_deact = ctrl.delete_coordinator.on_window_deactivate
+            ctrl.delete_coordinator.on_window_deactivate = lambda w: (deact_calls.append(w), orig_deact(w))
+
+            # (1) Genuine deactivation (another window becomes active) -> MUST restore toolbar!
+            box["active_window"] = other
+            box["focus_widget"] = None
+            ef.eventFilter(b, type("Ev", (), {"type": lambda _s: QEvent.Type.WindowDeactivate})())
+            self.assertEqual(deact_calls, [b])
+            self.assertFalse(ctrl._keyboard_hidden)
+            self.assertTrue(ctrl.toolbar.isVisible())
+
+            # (2) Activation when b is ALREADY frontmost in tracker -> MUST recompute and re-hide!
+            self.assertIs(fb._FG_TRACKER.front(), b)
+            box["active_window"] = b
+            box["focus_widget"] = b_edit
+            ef.eventFilter(b, type("Ev", (), {"type": lambda _s: QEvent.Type.WindowActivate})())
+            self.assertTrue(ctrl._keyboard_hidden)
+            self.assertFalse(ctrl.toolbar.isVisible())
+
+            # (3) Native WKWebView handoff: im visible + app foreground + focus=None + active=None
+            # + Browser isActiveWindow()==False -> WindowDeactivate MUST NOT restore toolbar!
+            b.isActiveWindow = lambda: False  # type: ignore[attr-defined]
+            box["active_window"] = None
+            box["focus_widget"] = None
+            box["active_modal"] = None
+            ef.eventFilter(b, type("Ev", (), {"type": lambda _s: QEvent.Type.WindowDeactivate})())
+            self.assertTrue(ctrl._keyboard_hidden)
+            self.assertFalse(ctrl.toolbar.isVisible())
+
+            ctrl.cleanup()
+
+    def test_editable_fallback_restores_on_genuine_deactivation_and_rehides_on_activation(self) -> None:
+        with _make_pr4_fastbar_env(content_width_box={"w": 320}, im_present=False) as env:
+            fb = env["fastbar"]
+            app = env["app"]
+            QEvent = env["QEvent"]
+            box = env["state_box"]
+            fb._CURRENT_CONFIG["profiles"]["mobile"]["keyboard_auto_hide"] = True
+
+            b = _PR4Browser(width=430)
+            b_edit = type("QLineEdit", (), {"window": lambda _s: b, "parent": lambda _s: None})()
+            box["top_levels"] = [b]
+            box["active_window"] = b
+            box["focus_widget"] = b_edit
+
+            ctrl = fb.BrowserToolbarController(b)
+            ctrl.attach()
+            ctrl._first_show_done = True
+            ef = b.event_filters[0]
+
+            app.focusChanged.emit(None, b_edit)
+            self.assertTrue(ctrl._keyboard_hidden)
+            self.assertFalse(ctrl.toolbar.isVisible())
+
+            # Genuine deactivation (even if active_window and focus_widget are None) MUST restore!
+            box["active_window"] = None
+            box["focus_widget"] = None
+            ef.eventFilter(b, type("Ev", (), {"type": lambda _s: QEvent.Type.WindowDeactivate})())
+            self.assertFalse(ctrl._keyboard_hidden)
+            self.assertTrue(ctrl.toolbar.isVisible())
+
+            # Re-activation with editable widget focused MUST re-hide!
+            box["active_window"] = b
+            box["focus_widget"] = b_edit
+            ef.eventFilter(b, type("Ev", (), {"type": lambda _s: QEvent.Type.WindowActivate})())
+            self.assertTrue(ctrl._keyboard_hidden)
+            self.assertFalse(ctrl.toolbar.isVisible())
+
+            ctrl.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()
