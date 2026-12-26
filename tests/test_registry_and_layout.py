@@ -5,14 +5,21 @@ Flags, Preview, Clear Selection, View Cycle (B4 host event order), and mixed dro
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import importlib
+import re
+import sys
+import types
 import unittest
-from typing import Any
+from typing import Any, Callable, Iterator, Optional
+from unittest import mock
 
 from src.actions import (
     ViewCycleController,
     compute_action_state,
     compute_dropdown_enabled,
     compute_presence_map,
+    get_flag_labels,
     has_valid_editor_content,
     trigger_clear_flag,
     trigger_clear_selection,
@@ -391,6 +398,596 @@ class TestFlagsPreviewAndViewCycleB4(unittest.TestCase):
         b.form.actionClear_Unused_Tags._enabled = True
         tags_state3 = {aid: compute_action_state(aid, b).enabled for aid in ("add_tags", "remove_tags", "clear_unused_tags")}
         self.assertTrue(compute_dropdown_enabled(tuple(tags_state3), tags_state3))
+
+
+class _HookSignal:
+    def __init__(self) -> None:
+        self.slots: list[Callable[..., Any]] = []
+
+    def connect(self, fn: Callable[..., Any]) -> None:
+        self.slots.append(fn)
+
+    def disconnect(self, fn: Callable[..., Any]) -> None:
+        self.slots.remove(fn)
+
+    def emit(self, *args: Any) -> None:
+        for fn in list(self.slots):
+            fn(*args)
+
+
+class _HookFakeAct(_FakeAct):
+    def __init__(self, enabled: bool = True, checked: bool = False, checkable: bool = False, text: str = "") -> None:
+        super().__init__(enabled=enabled, checked=checked, checkable=checkable, text=text)
+        self.changed = _HookSignal()
+
+
+class _HookFakeMenuFlag:
+    def __init__(self, enabled: bool = True) -> None:
+        self._enabled = enabled
+        self._menu_action = _HookFakeAct(enabled=enabled)
+
+    def isEnabled(self) -> bool:
+        return self._enabled
+
+    def menuAction(self) -> _HookFakeAct:
+        return self._menu_action
+
+
+class _HookBrowser(_FakeBrowser):
+    def __init__(
+        self,
+        *,
+        editor: Any = None,
+        single_card: bool = True,
+        n_sel: int = 1,
+        width: int = 1000,
+    ) -> None:
+        super().__init__(editor=editor, single_card=single_card, n_sel=n_sel)
+        self._width = width
+        self.destroyed = _HookSignal()
+        self.event_filters: list[Any] = []
+        self.toolbar_areas: dict[Any, Any] = {}
+        self.form.menuFlag = _HookFakeMenuFlag(n_sel > 0)
+        for idx, name in enumerate(("Red", "Orange", "Green", "Blue", "Pink", "Turquoise", "Purple"), 1):
+            setattr(self.form, f"action{name}_Flag", _HookFakeAct(True, checked=(idx == 1), checkable=True, text=f"&{name}"))
+        self.form.actionUndo = _HookFakeAct(True)
+        self.form.actionClear_Unused_Tags = _HookFakeAct(True)
+        self.form.actionAdd = _HookFakeAct(True)
+
+    def width(self) -> int:
+        return self._width
+
+    def installEventFilter(self, ef: Any) -> None:
+        self.event_filters.append(ef)
+
+    def removeEventFilter(self, ef: Any) -> None:
+        if ef in self.event_filters:
+            self.event_filters.remove(ef)
+
+    def addToolBar(self, area: Any, tb: Any) -> None:
+        self.toolbar_areas[tb] = area
+
+    def toolBarArea(self, tb: Any) -> Any:
+        return self.toolbar_areas.get(tb)
+
+
+@contextmanager
+def _pr2_fastbar_env(initial_flags: list[Any]) -> Iterator[dict[str, Any]]:
+    """Import real production ``src.fastbar`` with lightweight Qt fakes tracking toolbar layout calls."""
+    flag_box: dict[str, list[Any]] = {"items": list(initial_flags)}
+    single_shot_callbacks: list[Callable[[], None]] = []
+    created_toolbars: list[Any] = []
+
+    class _Obj:
+        def __init__(self, parent: Any = None) -> None:
+            self._parent = parent
+            self.delete_later_calls = 0
+
+        def setParent(self, parent: Any) -> None:
+            self._parent = parent
+
+        def parent(self) -> Any:
+            return self._parent
+
+        def deleteLater(self) -> None:
+            self.delete_later_calls += 1
+
+    class _QAction(_Obj):
+        def __init__(self, text: str = "", parent: Any = None) -> None:
+            super().__init__(parent)
+            self._text = text
+            self.triggered = _HookSignal()
+            self.changed = _HookSignal()
+            self._menu: Any = None
+            self.obj_name = ""
+            self.tooltip = ""
+            self._enabled = True
+            self.checkable = False
+            self.checked = False
+            self.icon: Any = None
+
+        def setObjectName(self, name: str) -> None:
+            self.obj_name = name
+
+        def setToolTip(self, tip: str) -> None:
+            self.tooltip = tip
+
+        def toolTip(self) -> str:
+            return self.tooltip
+
+        def setIcon(self, icon: Any) -> None:
+            self.icon = icon
+
+        def setMenu(self, menu: Any) -> None:
+            self._menu = menu
+
+        def menu(self) -> Any:
+            return self._menu
+
+        def setText(self, text: str) -> None:
+            self._text = text
+
+        def text(self) -> str:
+            return self._text
+
+        def setEnabled(self, value: bool) -> None:
+            self._enabled = bool(value)
+
+        def isEnabled(self) -> bool:
+            return self._enabled
+
+        def setCheckable(self, value: bool) -> None:
+            self.checkable = bool(value)
+
+        def setChecked(self, value: bool) -> None:
+            self.checked = bool(value)
+
+    class _QMenu(_Obj):
+        def __init__(self, parent: Any = None) -> None:
+            super().__init__(parent)
+            self.actions: list[Any] = []
+            self.aboutToShow = _HookSignal()
+            self.obj_name = ""
+
+        def setObjectName(self, name: str) -> None:
+            self.obj_name = name
+
+        def addAction(self, act: Any) -> None:
+            self.actions.append(act)
+
+        def close(self) -> None:
+            pass
+
+        def clear(self) -> None:
+            self.actions.clear()
+
+    class _ToolButton:
+        def __init__(self) -> None:
+            self.popup_mode: Any = None
+            self.focus_policy: Any = None
+
+        def setPopupMode(self, mode: Any) -> None:
+            self.popup_mode = mode
+
+        def setFocusPolicy(self, policy: Any) -> None:
+            self.focus_policy = policy
+
+    class _QToolBar(_Obj):
+        def __init__(self, title: str = "", parent: Any = None) -> None:
+            super().__init__(parent)
+            self.title = title
+            self.obj_name = ""
+            self.actions: list[Any] = []
+            self.add_widget_calls: list[Any] = []
+            self.max_height_calls: list[int] = []
+            self.icon_sizes: list[tuple[int, int]] = []
+            self.style_sheets: list[str] = []
+            self.tool_button_styles: list[Any] = []
+            self._buttons: dict[int, _ToolButton] = {}
+            self._visible = True
+            created_toolbars.append(self)
+
+        def setObjectName(self, name: str) -> None:
+            self.obj_name = name
+
+        def setMovable(self, _val: bool) -> None:
+            pass
+
+        def setFloatable(self, _val: bool) -> None:
+            pass
+
+        def isFloating(self) -> bool:
+            return False
+
+        def setIconSize(self, size: Any) -> None:
+            self.icon_sizes.append(size)
+
+        def setMaximumHeight(self, height: int) -> None:
+            self.max_height_calls.append(height)
+
+        def setToolButtonStyle(self, style: Any) -> None:
+            self.tool_button_styles.append(style)
+
+        def setStyleSheet(self, qss: str) -> None:
+            self.style_sheets.append(qss)
+
+        def setVisible(self, val: bool) -> None:
+            self._visible = bool(val)
+
+        def isVisible(self) -> bool:
+            return self._visible
+
+        def addAction(self, act: Any) -> None:
+            self.actions.append(act)
+            self._buttons[id(act)] = _ToolButton()
+
+        def addWidget(self, widget: Any) -> None:
+            self.add_widget_calls.append(widget)
+
+        def removeAction(self, act: Any) -> None:
+            if act in self.actions:
+                self.actions.remove(act)
+
+        def clear(self) -> None:
+            self.actions.clear()
+
+        def widgetForAction(self, act: Any) -> Optional[_ToolButton]:
+            return self._buttons.get(id(act))
+
+    class _QTimer(_Obj):
+        @staticmethod
+        def singleShot(_ms: int, cb: Callable[[], None]) -> None:
+            single_shot_callbacks.append(cb)
+
+        def __init__(self, parent: Any = None) -> None:
+            super().__init__(parent)
+            self.timeout = _HookSignal()
+
+        def setSingleShot(self, _flag: bool) -> None:
+            pass
+
+        def setInterval(self, _ms: int) -> None:
+            pass
+
+        def start(self, _ms: int = 0) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+    class _QApplication:
+        _inst: Any = None
+
+        def __init__(self) -> None:
+            self.applicationStateChanged = _HookSignal()
+            self.focusChanged = _HookSignal()
+            self.focusWindowChanged = _HookSignal()
+            self.aboutToQuit = _HookSignal()
+
+        @classmethod
+        def instance(cls) -> Any:
+            return cls._inst
+
+        @staticmethod
+        def applicationState() -> int:
+            return 4
+
+        @staticmethod
+        def activeWindow() -> Any:
+            return None
+
+        @staticmethod
+        def activeModalWidget() -> Any:
+            return None
+
+        @staticmethod
+        def activePopupWidget() -> Any:
+            return None
+
+        @staticmethod
+        def focusWidget() -> Any:
+            return None
+
+    _QApplication._inst = _QApplication()
+
+    aqt_mod = types.ModuleType("aqt")
+    aqt_mod.mw = types.SimpleNamespace(  # type: ignore[attr-defined]
+        addonManager=types.SimpleNamespace(addonFromModule=lambda _m: "kioku_fastbar"),
+        flags=types.SimpleNamespace(all=lambda: list(flag_box["items"])),
+    )
+    aqt_mod.gui_hooks = types.SimpleNamespace(  # type: ignore[attr-defined]
+        browser_menus_did_init=[],
+        browser_will_show=[],
+        browser_did_change_row=[],
+        undo_state_did_change=[],
+        operation_did_execute=[],
+        theme_did_change=[],
+        flag_label_did_change=[],
+        profile_will_close=[],
+    )
+
+    aqt_qt_mod = types.ModuleType("aqt.qt")
+    aqt_qt_mod.QAction = _QAction  # type: ignore[attr-defined]
+    aqt_qt_mod.QApplication = _QApplication  # type: ignore[attr-defined]
+    aqt_qt_mod.QDialog = _Obj  # type: ignore[attr-defined]
+    aqt_qt_mod.QDialogButtonBox = types.SimpleNamespace(  # type: ignore[attr-defined]
+        ButtonRole=types.SimpleNamespace(ResetRole=1),
+        StandardButton=types.SimpleNamespace(Save=2, Cancel=3),
+    )
+    aqt_qt_mod.QEvent = types.SimpleNamespace(  # type: ignore[attr-defined]
+        Type=types.SimpleNamespace(Close=1, Hide=2, WindowDeactivate=3, Show=4, Resize=5)
+    )
+    aqt_qt_mod.QLabel = _Obj  # type: ignore[attr-defined]
+    aqt_qt_mod.QMenu = _QMenu  # type: ignore[attr-defined]
+    aqt_qt_mod.QObject = _Obj  # type: ignore[attr-defined]
+    aqt_qt_mod.QPlainTextEdit = _Obj  # type: ignore[attr-defined]
+    aqt_qt_mod.QSize = lambda w, h: (w, h)  # type: ignore[attr-defined]
+    aqt_qt_mod.QTimer = _QTimer  # type: ignore[attr-defined]
+    aqt_qt_mod.QToolBar = _QToolBar  # type: ignore[attr-defined]
+    aqt_qt_mod.QToolButton = types.SimpleNamespace(  # type: ignore[attr-defined]
+        ToolButtonPopupMode=types.SimpleNamespace(InstantPopup=2)
+    )
+    aqt_qt_mod.QVBoxLayout = _Obj  # type: ignore[attr-defined]
+    aqt_qt_mod.Qt = types.SimpleNamespace(  # type: ignore[attr-defined]
+        ToolBarArea=types.SimpleNamespace(TopToolBarArea=1, BottomToolBarArea=2, LeftToolBarArea=4),
+        ToolButtonStyle=types.SimpleNamespace(ToolButtonIconOnly=0, ToolButtonTextUnderIcon=3),
+        FocusPolicy=types.SimpleNamespace(NoFocus=0),
+        FocusReason=types.SimpleNamespace(OtherFocusReason=7),
+        ApplicationState=types.SimpleNamespace(ApplicationActive=4, ApplicationInactive=2),
+    )
+
+    aqt_theme_mod = types.ModuleType("aqt.theme")
+    aqt_theme_mod.theme_manager = types.SimpleNamespace(night_mode=False)  # type: ignore[attr-defined]
+
+    aqt_utils_mod = types.ModuleType("aqt.utils")
+    aqt_utils_mod.tooltip = lambda *_a, **_kw: None  # type: ignore[attr-defined]
+
+    qta_mod = types.ModuleType("src.qtawesome")
+    qta_mod.icon = lambda *args, **kwargs: ("icon", args, kwargs)  # type: ignore[attr-defined]
+    qta_mod.reset_cache = lambda: None  # type: ignore[attr-defined]
+
+    import src as src_pkg
+
+    had_fastbar = hasattr(src_pkg, "fastbar")
+    orig_fastbar = getattr(src_pkg, "fastbar", None)
+    had_qta = hasattr(src_pkg, "qtawesome")
+    orig_qta = getattr(src_pkg, "qtawesome", None)
+
+    patched = {
+        "aqt": aqt_mod,
+        "aqt.qt": aqt_qt_mod,
+        "aqt.theme": aqt_theme_mod,
+        "aqt.utils": aqt_utils_mod,
+        "src.qtawesome": qta_mod,
+    }
+    with mock.patch.dict(sys.modules, patched):
+        sys.modules.pop("src.fastbar", None)
+        try:
+            fastbar_mod = importlib.import_module("src.fastbar")
+            yield {
+                "fastbar": fastbar_mod,
+                "flag_box": flag_box,
+                "single_shot_callbacks": single_shot_callbacks,
+                "created_toolbars": created_toolbars,
+                "Qt": aqt_qt_mod.Qt,
+                "QToolButton": aqt_qt_mod.QToolButton,
+            }
+        finally:
+            sys.modules.pop("src.fastbar", None)
+            if had_fastbar:
+                setattr(src_pkg, "fastbar", orig_fastbar)
+            elif hasattr(src_pkg, "fastbar"):
+                delattr(src_pkg, "fastbar")
+            if had_qta:
+                setattr(src_pkg, "qtawesome", orig_qta)
+            elif hasattr(src_pkg, "qtawesome"):
+                delattr(src_pkg, "qtawesome")
+
+
+class TestFlagLabelsRealHooksAndOverflowQSS(unittest.TestCase):
+    def test_get_flag_labels_reads_index_falls_back_to_number_rejects_bool_and_logs(self) -> None:
+        # Anki 26.x Flag shape uses .index (no .number attribute)
+        anki26_flags = [
+            types.SimpleNamespace(index=1, label="  Urgent  "),
+            types.SimpleNamespace(index=3, label="Vocab"),
+            types.SimpleNamespace(index=True, label="BoolTrue"),
+            types.SimpleNamespace(index=False, label="BoolFalse"),
+            types.SimpleNamespace(index=0, label="OutLow"),
+            types.SimpleNamespace(index=8, label="OutHigh"),
+            types.SimpleNamespace(index=2, label="   "),
+            types.SimpleNamespace(index=4, label=123),
+            # Fallback to .number when .index is absent or None
+            types.SimpleNamespace(number=5, label="LegacyFive"),
+            types.SimpleNamespace(index=None, number=6, label="FallbackSix"),
+            types.SimpleNamespace(index=None, number=True, label="BoolNum"),
+        ]
+        mw_fake = types.SimpleNamespace(flags=types.SimpleNamespace(all=lambda: anki26_flags))
+        labels = get_flag_labels(mw_fake)
+        self.assertEqual(labels[1], "Urgent")
+        self.assertEqual(labels[2], ACTION_SPECS["flag_2"].full_label)
+        self.assertEqual(labels[3], "Vocab")
+        self.assertEqual(labels[4], ACTION_SPECS["flag_4"].full_label)
+        self.assertEqual(labels[5], "LegacyFive")
+        self.assertEqual(labels[6], "FallbackSix")
+        self.assertEqual(labels[7], ACTION_SPECS["flag_7"].full_label)
+
+        # Raising mw.flags.all() logs a WARNING and returns clean defaults
+        def _boom() -> list[Any]:
+            raise RuntimeError("flags unavailable")
+
+        mw_err = types.SimpleNamespace(flags=types.SimpleNamespace(all=_boom))
+        with self.assertLogs("src.actions", level="WARNING") as logs:
+            err_labels = get_flag_labels(mw_err)
+        self.assertTrue(any("flag" in msg.lower() for msg in logs.output))
+        self.assertEqual(err_labels[1], ACTION_SPECS["flag_1"].full_label)
+        self.assertEqual(err_labels[7], ACTION_SPECS["flag_7"].full_label)
+
+    def test_real_hook_browser_did_change_row_reconciles_synchronously_b4(self) -> None:
+        with _pr2_fastbar_env([]) as env:
+            fastbar = env["fastbar"]
+            timers = env["single_shot_callbacks"]
+
+            for editor in (_ClassicEditor(True), NewEditor()):
+                browser = _HookBrowser(editor=editor, single_card=True, n_sel=1)
+                fastbar._on_browser_will_show(browser)
+                ctrl = fastbar._CONTROLLERS[browser]
+
+                for n_sel in (0, 2):
+                    # Enter Editor Only with table hidden and editor visible.
+                    browser.table._n_sel = 1
+                    browser.table._single = object()
+                    browser.singleCard = True
+                    ctrl.view_cycle.requested_mode = "editor_only"
+                    browser.table_pane.setVisible(False)
+                    browser.editor_pane.setVisible(True)
+                    timers.clear()
+
+                    # Simulate Anki hiding editor_pane at browser.py:649 before row hook 664.
+                    browser.table._n_sel = n_sel
+                    browser.table._single = None
+                    browser.singleCard = False
+                    browser.editor_pane.setVisible(False)
+
+                    fastbar._on_browser_did_change_row(browser)
+
+                    # Synchronous return (zero timer callbacks scheduled or flushed) MUST restore Split + table.
+                    self.assertEqual(timers, [])
+                    self.assertEqual(ctrl.view_cycle.requested_mode, "split")
+                    self.assertTrue(browser.table_pane.isVisible())
+
+                ctrl.cleanup()
+
+    def test_real_hook_flag_label_did_change_rebuilds_with_anki26_index_labels(self) -> None:
+        initial = [
+            types.SimpleNamespace(index=1, label="Exam"),
+            types.SimpleNamespace(index=3, label="Grammar"),
+        ]
+        with _pr2_fastbar_env(initial) as env:
+            fastbar = env["fastbar"]
+            flag_box = env["flag_box"]
+
+            browser = _HookBrowser(n_sel=1, single_card=True)
+            fastbar._on_browser_will_show(browser)
+            ctrl = fastbar._CONTROLLERS[browser]
+
+            self.assertEqual(ctrl._proxies["flag_1"].text(), "Exam")
+            self.assertEqual(ctrl._proxies["flag_1"].toolTip(), "Exam")
+            self.assertEqual(ctrl._proxies["flag_3"].text(), "Grammar")
+            sig_before = ctrl._last_signature
+            self.assertIn((1, "Exam"), sig_before[-1])
+            self.assertIn((3, "Grammar"), sig_before[-1])
+
+            old_proxies = list(ctrl._owned_items.proxy_actions)
+            flag_box["items"] = [
+                types.SimpleNamespace(index=1, label="Final Exam"),
+                types.SimpleNamespace(index=3, label="Kanji"),
+            ]
+            fastbar._on_flag_label_did_change()
+
+            for old_act in old_proxies:
+                self.assertEqual(old_act.delete_later_calls, 1)
+            self.assertEqual(ctrl._proxies["flag_1"].text(), "Final Exam")
+            self.assertEqual(ctrl._proxies["flag_1"].toolTip(), "Final Exam")
+            self.assertEqual(ctrl._proxies["flag_3"].text(), "Kanji")
+            self.assertEqual(ctrl._proxies["flag_3"].toolTip(), "Kanji")
+            self.assertNotEqual(ctrl._last_signature, sig_before)
+            self.assertIn((1, "Final Exam"), ctrl._last_signature[-1])
+            self.assertIn((3, "Kanji"), ctrl._last_signature[-1])
+            ctrl.cleanup()
+
+    def test_real_menu_flag_changed_preserves_computed_precedence_and_updates_dropdown(self) -> None:
+        with _pr2_fastbar_env([]) as env:
+            fastbar = env["fastbar"]
+            browser = _HookBrowser(n_sel=1, single_card=True)
+            fastbar._on_browser_will_show(browser)
+            ctrl = fastbar._CONTROLLERS[browser]
+
+            menu_flag_sig = browser.form.menuFlag.menuAction().changed
+            self.assertIn(ctrl._on_flag_menu_changed, menu_flag_sig.slots)
+
+            # menuFlag disabled while raw actionRed_Flag is enabled -> computed predicate wins!
+            browser.form.menuFlag._enabled = False
+            browser.form.actionRed_Flag._enabled = True
+            menu_flag_sig.emit()
+            browser.form.actionRed_Flag.changed.emit()
+            self.assertFalse(ctrl._proxies["flag_1"].isEnabled())
+            # flag_clear still enabled (selection > 0 and live current_card), so group_flags stays enabled.
+            self.assertTrue(ctrl._proxies["flag_clear"].isEnabled())
+            self.assertTrue(ctrl._dropdowns["group_flags"][0].isEnabled())
+
+            # Enable menuFlag with live current_card -> flag_1 re-enables.
+            browser.form.menuFlag._enabled = True
+            menu_flag_sig.emit()
+            self.assertTrue(ctrl._proxies["flag_1"].isEnabled())
+            self.assertTrue(ctrl._proxies["flag_clear"].isEnabled())
+            self.assertTrue(ctrl._dropdowns["group_flags"][0].isEnabled())
+
+            # Stale cached current_card with live_current_card == None -> both disable and group disables.
+            browser.table._cur = None
+            menu_flag_sig.emit()
+            self.assertFalse(ctrl._proxies["flag_1"].isEnabled())
+            self.assertFalse(ctrl._proxies["flag_clear"].isEnabled())
+            self.assertFalse(ctrl._dropdowns["group_flags"][0].isEnabled())
+            ctrl.cleanup()
+
+    def test_toolbar_no_max_height_add_action_only_and_compact_qss_height_range(self) -> None:
+        with _pr2_fastbar_env([]) as env:
+            fastbar = env["fastbar"]
+            QToolButton = env["QToolButton"]
+            Qt = env["Qt"]
+
+            browser = _HookBrowser(n_sel=1, single_card=True)
+            fastbar._on_browser_will_show(browser)
+            ctrl = fastbar._CONTROLLERS[browser]
+            tb = ctrl.toolbar
+
+            for density in ("full_labels", "short_labels", "compact"):
+                fastbar._CURRENT_CONFIG["profiles"]["desktop"]["density"] = density
+                ctrl.rebuild(force=True)
+                self.assertEqual(tb.max_height_calls, [], f"setMaximumHeight called for density={density}")
+                self.assertEqual(tb.add_widget_calls, [], f"addWidget called for density={density}")
+                self.assertGreater(len(tb.actions), 0)
+                for act in tb.actions:
+                    btn = tb.widgetForAction(act)
+                    self.assertIsNotNone(btn)
+                    self.assertEqual(btn.focus_policy, Qt.FocusPolicy.NoFocus)
+                    if act.menu() is not None:
+                        self.assertEqual(btn.popup_mode, QToolButton.ToolButtonPopupMode.InstantPopup)
+
+            ctrl.cleanup()
+
+        # Verify QSS invariants across all densities, presets, and themes.
+        for night_mode in (False, True):
+            for density in ("full_labels", "short_labels", "compact"):
+                for preset in ("small", "medium", "large"):
+                    qss = build_toolbar_qss(night_mode=night_mode, density=density, size_preset=preset)
+                    self.assertNotIn("!important", qss)
+                    tb_block = re.search(r"QToolBar#KiokuFastbar\s*\{([^}]*)\}", qss)
+                    self.assertIsNotNone(tb_block)
+                    self.assertNotIn("max-height", tb_block.group(1))
+                    self.assertNotRegex(tb_block.group(1), r"(^|[;\s])height\s*:")
+                    mi_block = re.search(r"QToolBar#KiokuFastbar\s+QToolButton::menu-indicator\s*\{([^}]*)\}", qss)
+                    self.assertIsNotNone(mi_block)
+                    self.assertIn("image: none;", mi_block.group(1))
+                    self.assertIn("width: 0px;", mi_block.group(1))
+                    if density == "compact":
+                        btn_block = re.search(r"QToolBar#KiokuFastbar\s+QToolButton\s*\{([^}]*)\}", qss)
+                        self.assertIsNotNone(btn_block)
+                        min_h_match = re.search(r"min-height:\s*(\d+)px;", btn_block.group(1))
+                        pad_match = re.search(r"padding:\s*(\d+)px\s+\d+px;", btn_block.group(1))
+                        self.assertIsNotNone(min_h_match)
+                        self.assertIsNotNone(pad_match)
+                        min_h = int(min_h_match.group(1))
+                        pad_y = int(pad_match.group(1))
+                        icon_pt = effective_icon_size_pt("compact", preset)
+                        self.assertGreaterEqual(min_h, icon_pt)
+                        # Account for 1px bottom border (+0px to +2px Qt style margin)
+                        self.assertGreaterEqual(min_h + 2 * pad_y + 1, 40)
+                        self.assertLessEqual(min_h + 2 * pad_y + 1, 44)
+                        self.assertGreaterEqual(min_h + 2 * pad_y + 3, 40)
+                        self.assertLessEqual(min_h + 2 * pad_y + 3, 44)
+                        self.assertGreaterEqual(effective_toolbar_height_pt("compact", preset), 40)
+                        self.assertLessEqual(effective_toolbar_height_pt("compact", preset), 44)
 
 
 if __name__ == "__main__":

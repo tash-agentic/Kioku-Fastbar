@@ -17,6 +17,7 @@ from .config import (
     ACTION_SPECS,
     PR1_BUILTIN_ACTION_IDS,
     SIBLING_ACTION_IDS,
+    is_exact_int,
 )
 
 FLAG_SWATCH_COLORS: dict[int, str] = {
@@ -192,11 +193,13 @@ def get_flag_labels(mw_obj: Any = None) -> dict[int, str]:
         return defaults
     try:
         for flag in all_fn():
-            num = getattr(flag, "number", None)
+            num = getattr(flag, "index", None)
+            if num is None:
+                num = getattr(flag, "number", None)
             label = getattr(flag, "label", None)
-            if isinstance(num, int) and 1 <= num <= 7 and isinstance(label, str) and label.strip():
+            if is_exact_int(num) and 1 <= num <= 7 and isinstance(label, str) and label.strip():
                 defaults[num] = label.strip()
-    except (AttributeError, RuntimeError, TypeError) as exc:
+    except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
         logger.warning("Kioku Fastbar: failed to read dynamic flag labels from mw.flags.all(): %s", exc)
     return defaults
 

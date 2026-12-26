@@ -36,14 +36,32 @@ SIZE_PRESET_HEIGHT_PT: dict[str, int] = {
     "large": 48,
 }
 
+COMPACT_MIN_HEIGHT_PT = 40
+COMPACT_MAX_HEIGHT_PT = 44
+
+COMPACT_ICON_PT: dict[str, int] = {
+    "small": 18,
+    "medium": 20,
+    "large": 22,
+}
+
+COMPACT_BUTTON_CONTENT_HEIGHT_PT: dict[str, int] = {
+    "small": 27,   # 27 + 2*6 pad = 39px button (+1px border = 40px; +2px style margin = 42px)
+    "medium": 28,  # 28 + 2*6 pad = 40px button (+1px border = 41px; +2px style margin = 43px)
+    "large": 29,   # 29 + 2*6 pad = 41px button (+1px border = 42px; +2px style margin = 44px)
+}
+
 
 def effective_icon_size_pt(density: str, size_preset: str) -> int:
     if density == "short_labels" and size_preset == "medium":
         return SHORT_LABELS_ICON_PT
+    if density == "compact":
+        return COMPACT_ICON_PT.get(size_preset, COMPACT_ICON_PT["medium"])
     return SIZE_PRESET_ICON_PT.get(size_preset, 16)
 
 
 def effective_toolbar_height_pt(density: str, size_preset: str) -> int:
+    """Single-row target/budget height helper (must NOT be passed to ``QToolBar.setMaximumHeight``)."""
     if density == "short_labels":
         return SHORT_LABELS_MAX_HEIGHT_PT
     if density == "compact":
@@ -81,10 +99,15 @@ def build_toolbar_qss(
 ) -> str:
     """Build valid Qt 6 QSS with zero ``!important`` declarations."""
     c = theme_colors(night_mode)
-    pad_x = SHORT_LABELS_MAX_PAD_X_PT if density == "short_labels" else (4 if density == "compact" else 6)
-    pad_y = 2 if density == "short_labels" else 3
+    pad_x = SHORT_LABELS_MAX_PAD_X_PT if density == "short_labels" else 6
+    pad_y = 2 if density == "short_labels" else (6 if density == "compact" else 3)
     spacing = SHORT_LABELS_SPACING_PT if density == "short_labels" else 0
     margin_h = 2 if density == "short_labels" else 4
+    btn_min_h_rule = (
+        f" min-height: {COMPACT_BUTTON_CONTENT_HEIGHT_PT.get(size_preset, COMPACT_BUTTON_CONTENT_HEIGHT_PT['medium'])}px;"
+        if density == "compact"
+        else ""
+    )
     dim_rule = (
         f"QToolButton:disabled {{ color: {c['fg_disabled']}; }}"
         if selection_dimming
@@ -105,6 +128,7 @@ def build_toolbar_qss(
         f" border-radius: 4px;"
         f" padding: {pad_y}px {pad_x}px;"
         f" margin: 0px;"
+        f"{btn_min_h_rule}"
         f"}}"
         f" QToolBar#KiokuFastbar QToolButton::menu-indicator {{"
         f" image: none;"

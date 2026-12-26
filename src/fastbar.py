@@ -543,6 +543,7 @@ class BrowserToolbarController:
     def _dispose_toolbar_items(self) -> None:
         dispose_toolbar_items(self.toolbar, self._owned_items, is_deleted=is_qt_deleted)
         self._proxies.clear()
+        self._menu_proxy_ids.clear()
         self._dropdowns.clear()
         self._proxy_enabled.clear()
 
@@ -584,7 +585,6 @@ class BrowserToolbarController:
             selection_dimming = bool(profile_cfg.get("selection_dimming", True))
             icon_pt = effective_icon_size_pt(density, size_preset)
             tb.setIconSize(QSize(icon_pt, icon_pt))
-            tb.setMaximumHeight(effective_toolbar_height_pt(density, size_preset))
             if density == "compact":
                 tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
             else:
