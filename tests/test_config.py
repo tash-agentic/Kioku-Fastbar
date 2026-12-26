@@ -220,6 +220,16 @@ def _production_fastbar_env(
         def setFocus(self) -> None:
             self.focused = True
 
+        def setAccessibleName(self, name: str) -> None:
+            self.accessible_name = name
+
+        def setToolTip(self, tip: str) -> None:
+            self.tool_tip = tip
+
+        def setAttribute(self, attr: Any, on: bool = True) -> None:
+            self.attributes = getattr(self, "attributes", {})
+            self.attributes[attr] = bool(on)
+
         def layout(self) -> Any:
             return self._layout
 
@@ -303,6 +313,9 @@ def _production_fastbar_env(
 
         def setText(self, text: str) -> None:
             self.text = text
+
+        def setAlignment(self, align: Any) -> None:
+            self.alignment = align
 
     class _FakePlainTextEdit(_FakeWidget):
         class LineWrapMode:
@@ -457,7 +470,15 @@ def _production_fastbar_env(
                 "reload_btn": _find_btn("Reload"),
                 "cancel_btn": _find_btn("Cancel"),
                 "reset_btn": _find_btn("Reset Profile to Defaults"),
-                "replace_btn": _find_btn("Replace Protected Config with Clean v2 Defaults..."),
+                "replace_btn": next(
+                    (
+                        b
+                        for b in active_btns
+                        if getattr(b, "accessible_name", "") == "Replace Protected Config with Clean v2 Defaults..."
+                        or b.text == "Replace Protected Config with Clean v2 Defaults..."
+                    ),
+                    None,
+                ),
                 "profile_mode_combo": profile_mode_combo,
             }
             opened_dialogs.append(state)
@@ -506,7 +527,7 @@ def _production_fastbar_env(
     aqt_qt_mod.QScrollArea = _FakeScrollArea  # type: ignore[attr-defined]
     aqt_qt_mod.QSize = lambda w, h: (w, h)  # type: ignore[attr-defined]
     aqt_qt_mod.QSizePolicy = types.SimpleNamespace(  # type: ignore[attr-defined]
-        Policy=types.SimpleNamespace(Expanding="Expanding", Fixed="Fixed"),
+        Policy=types.SimpleNamespace(Expanding="Expanding", Fixed="Fixed", Ignored="Ignored", Minimum="Minimum"),
     )
     aqt_qt_mod.QTimer = type("QTimer", (_FakeObject,), {"singleShot": staticmethod(lambda _ms, _cb: None)})  # type: ignore[attr-defined]
     aqt_qt_mod.QToolBar = type("QToolBar", (_FakeObject,), {})  # type: ignore[attr-defined]
@@ -519,6 +540,8 @@ def _production_fastbar_env(
         FocusPolicy=types.SimpleNamespace(NoFocus=0),
         ApplicationState=types.SimpleNamespace(ApplicationActive=4),
         ScrollBarPolicy=types.SimpleNamespace(ScrollBarAlwaysOff="ScrollBarAlwaysOff"),
+        AlignmentFlag=types.SimpleNamespace(AlignCenter="AlignCenter"),
+        WidgetAttribute=types.SimpleNamespace(WA_TransparentForMouseEvents="WA_TransparentForMouseEvents"),
     )
 
     aqt_theme_mod = types.ModuleType("aqt.theme")

@@ -479,6 +479,16 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
         def setFocus(self) -> None:
             self.focused = True
 
+        def setAccessibleName(self, name: str) -> None:
+            self.accessible_name = name
+
+        def setToolTip(self, tip: str) -> None:
+            self.tool_tip = tip
+
+        def setAttribute(self, attr: Any, on: bool = True) -> None:
+            self.attributes = getattr(self, "attributes", {})
+            self.attributes[attr] = bool(on)
+
         def setWindowTitle(self, _t: str) -> None:
             pass
 
@@ -522,6 +532,9 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
 
         def setWordWrap(self, v: bool) -> None:
             self.word_wrap = bool(v)
+
+        def setAlignment(self, align: Any) -> None:
+            self.alignment = align
 
     class QPushButton(QWidget):
         def __init__(self, text: str = "", parent: Any = None) -> None:
@@ -624,10 +637,18 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
         class Policy:
             Expanding = "Expanding"
             Fixed = "Fixed"
+            Ignored = "Ignored"
+            Minimum = "Minimum"
 
     class Qt:
         class ScrollBarPolicy:
             ScrollBarAlwaysOff = "ScrollBarAlwaysOff"
+
+        class AlignmentFlag:
+            AlignCenter = "AlignCenter"
+
+        class WidgetAttribute:
+            WA_TransparentForMouseEvents = "WA_TransparentForMouseEvents"
 
     class _FakeGeom:
         def width(self) -> int:
@@ -1006,8 +1027,18 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
 
             def _dialog_hook(dlg: Any) -> None:
                 replace_btn = next(
-                    b for b in state["buttons"] if not b.deleted and "Replace Protected Config" in b.text
+                    b
+                    for b in state["buttons"]
+                    if not b.deleted
+                    and "Replace Protected Config" in (getattr(b, "accessible_name", "") or b.text)
                 )
+                self.assertEqual(replace_btn.min_width, 0)
+                self.assertEqual(replace_btn.size_policy[0], "Ignored")
+                self.assertGreaterEqual(replace_btn.min_height, 44)
+                inner_lbl = replace_btn.layout().items[0].widget()
+                self.assertTrue(inner_lbl.word_wrap)
+                self.assertEqual(inner_lbl.min_width, 0)
+                self.assertEqual(inner_lbl.attributes.get("WA_TransparentForMouseEvents"), True)
                 replace_btn.clicked.emit()
 
             state["preview_exec_hook"] = _preview_hook

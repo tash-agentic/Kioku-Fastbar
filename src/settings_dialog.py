@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 from typing import Any, Callable, Optional
+
+logger = logging.getLogger(__name__)
 
 from .config import (
     ACTION_SPECS,
@@ -52,6 +55,7 @@ ORDER_CARD_MARGIN_PT = 4
 ROW_SPACING_PT = 6
 ORDER_MOVE_BTN_WIDTH_PT = 56
 ORDER_ROW_MIN_COMBO_WIDTH_PT = 120
+REPLACE_PROTECTED_LABEL = "Replace Protected Config with Clean v2 Defaults..."
 
 
 def compute_bounded_dialog_size(
@@ -91,12 +95,14 @@ def _available_screen_size(parent: Any, app_cls: Any) -> tuple[Optional[int], Op
     if parent is not None and hasattr(parent, "screen"):
         try:
             screen = parent.screen()
-        except Exception:
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            logger.debug("Kioku Fastbar: parent.screen() unavailable: %s", exc)
             screen = None
     if screen is None and hasattr(app_cls, "primaryScreen"):
         try:
             screen = app_cls.primaryScreen()
-        except Exception:
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            logger.debug("Kioku Fastbar: primaryScreen() unavailable: %s", exc)
             screen = None
     if screen is None or not hasattr(screen, "availableGeometry"):
         return (None, None)
@@ -105,7 +111,8 @@ def _available_screen_size(parent: Any, app_cls: Any) -> tuple[Optional[int], Op
         w = int(geom.width()) if hasattr(geom, "width") else None
         h = int(geom.height()) if hasattr(geom, "height") else None
         return (w, h)
-    except Exception:
+    except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+        logger.debug("Kioku Fastbar: screen.availableGeometry() unavailable: %s", exc)
         return (None, None)
 
 
@@ -380,9 +387,19 @@ def open_settings_dialog(
     status_label = _configure_label(QLabel("", dlg))
     outer.addWidget(status_label)
 
-    replace_btn = _configure_button(
-        QPushButton("Replace Protected Config with Clean v2 Defaults...", dlg)
-    )
+    replace_btn = QPushButton("", dlg)
+    replace_btn.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
+    replace_btn.setMinimumWidth(0)
+    replace_btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
+    replace_btn.setAccessibleName(REPLACE_PROTECTED_LABEL)
+    replace_btn.setToolTip(REPLACE_PROTECTED_LABEL)
+    replace_btn_layout = QVBoxLayout(replace_btn)
+    replace_btn_layout.setContentsMargins(COMPACT_MARGIN_PT, 4, COMPACT_MARGIN_PT, 4)
+    replace_btn_layout.setSpacing(0)
+    replace_btn_label = _configure_label(QLabel(REPLACE_PROTECTED_LABEL, replace_btn))
+    replace_btn_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    replace_btn_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+    replace_btn_layout.addWidget(replace_btn_label)
     outer.addWidget(replace_btn)
 
     scroll = QScrollArea(dlg)
@@ -430,9 +447,15 @@ def open_settings_dialog(
         ro = ctrl.is_read_only
         editable = ctrl.is_editable
         if ro:
+            conflict_note = (
+                " Conflict detected: editing and replacement are locked until you click Reload."
+                if ctrl.last_conflict
+                else ""
+            )
             banner.setText(
                 f"Read-only ({ctrl.tier}: {ctrl.reason}). "
                 f"{ctrl.classification.warning or 'Automatic and interactive writes are disabled.'}"
+                f"{conflict_note}"
             )
             banner.setStyleSheet("background-color: #5c2d2d; color: #ffffff; padding: 8px; border-radius: 4px;")
         elif ctrl.last_conflict:
