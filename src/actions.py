@@ -522,18 +522,37 @@ class DeleteCoordinator:
             return
         if dialog_win is not self._active_delete_window:
             return
+        if not self._app_env.is_foreground():
+            self._invalidate_pending()
+            return
+        browser = self._browser_ref()
+        active_win = self._app_env.active_window()
+        modal = self._app_env.active_modal()
+        popup = self._app_env.active_popup()
+        focus_w = self._app_env.focus_widget()
+        # Exempt normal modal return to the owning Browser when no unrelated modal/popup/focus exists.
         if (
-            self._app_env.is_foreground()
-            and self._app_env.active_window() is None
-            and self._app_env.focus_widget() is None
+            browser is not None
+            and active_win is browser
+            and popup is None
+            and modal is None
+            and (focus_w is None or _default_widget_in_window(focus_w, browser))
         ):
+            return
+        if active_win is None and focus_w is None and popup is None and modal is None:
+            # Transient null activation during normal dismissal OR inconclusive native handoff.
+            # Only normal user-initiated dismissal may clear this on verified return to browser.
             self._ownership_uncertain = True
             return
         self._invalidate_pending()
 
     def on_dialog_hidden(self, dialog_win: Any) -> None:
-        if self._in_own_dialog and dialog_win is self._active_delete_window:
-            self._invalidate_pending()
+        if not self._in_own_dialog or dialog_win is not self._active_delete_window:
+            return
+        if bool(getattr(self._active_delete_dialog, "user_dismissed", False)):
+            # Normal Qt modal acceptance/dismissal emits Hide before exec() returns.
+            return
+        self._invalidate_pending()
 
     def on_active_window_changed(self, win: Any, browser: Any) -> None:
         if self._active_request_token is None and self._active_delete_dialog is None:
@@ -770,6 +789,7 @@ class DeleteCoordinator:
         self._active_delete_dialog = dialog
         self._active_delete_window = dialog_win
         self._in_own_dialog = True
+        dialog_user_dismissed = False
         try:
             remove_observer = _install_dialog_observer(self, dialog_win)
             # Recheck right before exec().
@@ -779,6 +799,7 @@ class DeleteCoordinator:
             if not self.has_interaction_ownership(browser, allow_own_dialog=True):
                 return "aborted_ownership"
             accepted = bool(dialog.exec())
+            dialog_user_dismissed = bool(getattr(dialog, "user_dismissed", False))
         finally:
             if remove_observer is not None:
                 remove_observer()
@@ -788,6 +809,22 @@ class DeleteCoordinator:
 
         if not accepted:
             return "canceled"
+
+        # If a transient null activation occurred strictly during normal user-initiated
+        # dialog dismissal AND ownership has cleanly returned to the Browser, clear it.
+        if (
+            dialog_user_dismissed
+            and self._ownership_uncertain
+            and self._app_env.is_foreground()
+            and self._app_env.active_window() is browser
+            and self._app_env.active_modal() is None
+            and self._app_env.active_popup() is None
+            and (
+                self._app_env.focus_widget() is None
+                or _default_widget_in_window(self._app_env.focus_widget(), browser)
+            )
+        ):
+            self._ownership_uncertain = False
 
         # Immediately after confirmation: recheck validity & ownership.
         post_valid, post_reason = self.is_request_valid(browser, token, initial_nids)
@@ -905,6 +942,11 @@ def _install_dialog_observer(coord: DeleteCoordinator, dialog_win: Any) -> Optio
                 w.removeEventFilter(obs)
             except Exception:
                 pass
+        if hasattr(obs, "deleteLater") and not is_qt_deleted(obs):
+            try:
+                obs.deleteLater()
+            except Exception:
+                pass
 
     return _remove
 
@@ -922,14 +964,30 @@ class _QtDeleteDialogWrapper:
         self._cancel_btn = box.addButton(QMessageBox.StandardButton.Cancel)
         box.setDefaultButton(self._cancel_btn)
         self._box = box
+        self._user_dismissed = False
+        self._on_button_clicked = self._mark_user_dismissed
+        self._box.buttonClicked.connect(self._on_button_clicked)
+
+    def _mark_user_dismissed(self, _button: Any = None) -> None:
+        self._user_dismissed = True
+
+    @property
+    def user_dismissed(self) -> bool:
+        return self._user_dismissed
 
     @property
     def window_widget(self) -> Any:
         return self._box
 
     def exec(self) -> bool:
-        self._box.exec()
-        return self._box.clickedButton() is self._del_btn
+        try:
+            self._box.exec()
+            return self._user_dismissed and (self._box.clickedButton() is self._del_btn)
+        finally:
+            try:
+                self._box.buttonClicked.disconnect(self._on_button_clicked)
+            except Exception:
+                pass
 
     def reject(self) -> None:
         self._box.reject()

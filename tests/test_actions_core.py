@@ -464,6 +464,7 @@ class TestDeleteCoordinatorB2(unittest.TestCase):
                 self._box = inner_box
                 self._on_exec = on_exec
                 self.rejected = False
+                self.user_dismissed = False
 
             @property
             def window_widget(self) -> FakeWidget:
@@ -477,13 +478,13 @@ class TestDeleteCoordinatorB2(unittest.TestCase):
             def reject(self) -> None:
                 self.rejected = True
 
-        # 1. Own QMessageBox widget differs from Python wrapper -> must succeed on normal handoff.
+        # 1. Normal Qt acceptance: user_dismissed=True, Hide + WindowDeactivate returning to browser -> dispatches once!
         b = FakeBrowser(editor=FakeClassicEditor(True))
         s = self._make_env(b)
         coord = DeleteCoordinator(b, app_env=s["env"])
         box = FakeWidget(visible=True, parent_window=None)
 
-        def _handoff_with_box(w: WrapperDialog) -> None:
+        def _qt_accept_sequence(w: WrapperDialog) -> None:
             s["active_win"] = box
             s["modal"] = box
             s["focus"] = FakeWidget(parent_window=box)
@@ -491,16 +492,76 @@ class TestDeleteCoordinatorB2(unittest.TestCase):
             coord.on_focus_changed(b.table_view, s["focus"], b)
             self.assertFalse(w.rejected)
             self.assertTrue(coord.has_interaction_ownership(b, allow_own_dialog=True))
-            # Return cleanly to Browser
+            # User clicks Delete -> Qt emits Hide and WindowDeactivate before exec() returns.
+            w.user_dismissed = True
+            coord.on_dialog_hidden(box)
             s["modal"] = None
             s["active_win"] = b
             s["focus"] = b.table_view
+            coord.on_dialog_deactivate(box)
+            self.assertFalse(w.rejected)
 
-        coord.trigger_delete(b, confirm_delete=True, dialog_factory=lambda _b, _n: WrapperDialog(box, on_exec=_handoff_with_box))
+        coord.trigger_delete(b, confirm_delete=True, dialog_factory=lambda _b, _n: WrapperDialog(box, on_exec=_qt_accept_sequence))
         b.editor.flush()
         self.assertEqual(b.form.actionDelete.trigger_count, 1)
 
-        # 2. Dialog deactivate / hide cancels deletion cleanly.
+        # 2. Normal Qt acceptance with transient None/None during dialog deactivate -> recovers cleanly on return to browser.
+        b_null = FakeBrowser(editor=FakeClassicEditor(True))
+        s_null = self._make_env(b_null)
+        coord_null = DeleteCoordinator(b_null, app_env=s_null["env"])
+        box_null = FakeWidget(visible=True, parent_window=None)
+
+        def _qt_accept_transient_null(w: WrapperDialog) -> None:
+            s_null["active_win"] = box_null
+            s_null["modal"] = box_null
+            w.user_dismissed = True
+            coord_null.on_dialog_hidden(box_null)
+            s_null["modal"] = None
+            s_null["active_win"] = None
+            s_null["focus"] = None
+            coord_null.on_dialog_deactivate(box_null)
+            # Ownership returns cleanly to Browser before exec() finishes.
+            s_null["active_win"] = b_null
+            s_null["focus"] = b_null.table_view
+
+        coord_null.trigger_delete(b_null, confirm_delete=True, dialog_factory=lambda _b, _n: WrapperDialog(box_null, on_exec=_qt_accept_transient_null))
+        b_null.editor.flush()
+        self.assertEqual(b_null.form.actionDelete.trigger_count, 1)
+
+        # 3. Unexpected Hide without user dismissal rejects & aborts.
+        b_hide = FakeBrowser(editor=FakeClassicEditor(True))
+        s_hide = self._make_env(b_hide)
+        coord_hide = DeleteCoordinator(b_hide, app_env=s_hide["env"])
+        box_hide = FakeWidget(visible=True, parent_window=None)
+        hide_seen: list[WrapperDialog] = []
+        coord_hide.trigger_delete(
+            b_hide,
+            confirm_delete=True,
+            dialog_factory=lambda _b, _n: (d := WrapperDialog(box_hide, on_exec=lambda _w: coord_hide.on_dialog_hidden(box_hide)), hide_seen.append(d))[0],
+        )
+        b_hide.editor.flush()
+        self.assertTrue(hide_seen[0].rejected)
+        self.assertEqual(b_hide.form.actionDelete.trigger_count, 0)
+
+        # 4. Inconclusive None/None dialog deactivate WITHOUT user dismissal fails closed.
+        b_unc = FakeBrowser(editor=FakeClassicEditor(True))
+        s_unc = self._make_env(b_unc)
+        coord_unc = DeleteCoordinator(b_unc, app_env=s_unc["env"])
+        box_unc = FakeWidget(visible=True, parent_window=None)
+
+        def _inconclusive_dialog_deact(_w: WrapperDialog) -> None:
+            s_unc["active_win"] = None
+            s_unc["modal"] = None
+            s_unc["focus"] = None
+            coord_unc.on_dialog_deactivate(box_unc)
+            s_unc["active_win"] = b_unc
+            s_unc["focus"] = b_unc.table_view
+
+        coord_unc.trigger_delete(b_unc, confirm_delete=True, dialog_factory=lambda _b, _n: WrapperDialog(box_unc, on_exec=_inconclusive_dialog_deact))
+        b_unc.editor.flush()
+        self.assertEqual(b_unc.form.actionDelete.trigger_count, 0)
+
+        # 5. External window taking over during dialog deactivate rejects & aborts.
         b2 = FakeBrowser(editor=FakeClassicEditor(True))
         s2 = self._make_env(b2)
         coord2 = DeleteCoordinator(b2, app_env=s2["env"])

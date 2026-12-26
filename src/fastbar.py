@@ -342,8 +342,8 @@ class BrowserToolbarController:
         if hasattr(browser, "destroyed"):
             try:
                 browser.destroyed.connect(self._on_browser_destroyed)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Kioku Fastbar: failed to connect browser.destroyed: %s", exc)
 
         # Connect selection model signals if available
         self._connect_selection_signals(browser)
@@ -392,8 +392,8 @@ class BrowserToolbarController:
                     sig.connect(slot)
                     self._app_connections.append((sig, slot))
                     connected_any = True
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Kioku Fastbar: failed to connect %s: %s", sig_name, exc)
         if connected_any:
             self._selection_connected = True
 
@@ -556,8 +556,8 @@ class BrowserToolbarController:
                     try:
                         native.changed.connect(slot)
                         self._native_connections.append((native.changed, slot))
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning("Kioku Fastbar: failed to connect native.changed for %s: %s", aid, exc)
 
             self.refresh_all_states()
         finally:
