@@ -870,6 +870,75 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
         self.assertLessEqual(fallback_w, PHONE_MIN_WIDTH_PT)
         self.assertLessEqual(fallback_pw, PHONE_MIN_WIDTH_PT)
 
+    def test_profile_and_reorder_rebuilds_preserve_scroll_and_focus(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            qt, state = _build_fake_qt_module()
+
+            def exercise(_dlg: Any) -> None:
+                scroll = state["scrolls"][0]
+                bar = types.SimpleNamespace(position=0)
+                bar.value = lambda: bar.position
+                bar.setValue = lambda value: setattr(bar, "position", value)
+                scroll.verticalScrollBar = lambda: bar
+                # Qt can scroll to the final row as focus moves off detached widgets.
+                scroll.setFocus = lambda: bar.setValue(3231)
+
+                def selector() -> Any:
+                    return next(c for c in state["combos"] if not c.deleted
+                                and [v for _, v in c.items] == ["desktop", "mobile"])
+
+                def buttons(label: str) -> list[Any]:
+                    return [b for b in state["buttons"] if not b.deleted and b.text == label]
+
+                selector().setCurrentIndex(1)
+                selector().currentIndexChanged.emit(1)
+                self.assertEqual(selector().currentData(), "mobile")
+                self.assertTrue(selector().focused)
+                self.assertEqual(bar.value(), 0)
+                for name, before, after in (("Down", 1, 2), ("Up", 2, 1)):
+                    bar.setValue(700)
+                    buttons(name)[before].clicked.emit()
+                    self.assertTrue(buttons(name)[after].focused)
+                    self.assertEqual(bar.value(), 700)
+
+            state["dialog_exec_hook"] = exercise
+            with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
+                open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
+
+    def test_checkbox_hit_area_reaches_all_row_edges(self) -> None:
+        width, height = 300, TOUCH_MIN_HEIGHT_PT
+
+        class _Rect:
+            def contains(self, point: tuple[int, int]) -> bool:
+                x, y = point
+                return 0 <= x < width and 0 <= y < height
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config(), "rev": 1})
+            mgr = _FakeAddonManager(root)
+            fake_qt, state = _build_fake_qt_module()
+            fake_aqt = types.ModuleType("aqt")
+            fake_aqt.qt = fake_qt  # type: ignore[attr-defined]
+
+            def _dialog_hook(_dlg: Any) -> None:
+                checkboxes = [cb for cb in state["checkboxes"] if not cb.deleted]
+                self.assertEqual(len(checkboxes), 4 if SHOW_PR4_CONTROLS else 3)
+                for cb in checkboxes:
+                    with self.subTest(checkbox=cb.text), patch.object(cb, "rect", return_value=_Rect(), create=True):
+                        self.assertTrue(cb.hitButton((0, 0)))
+                        self.assertTrue(cb.hitButton((width - 1, height - 1)))
+                        self.assertFalse(cb.hitButton((-1, 0)))
+                        self.assertFalse(cb.hitButton((0, -1)))
+                        self.assertFalse(cb.hitButton((width, height - 1)))
+                        self.assertFalse(cb.hitButton((width - 1, height)))
+
+            state["dialog_exec_hook"] = _dialog_hook
+            with patch.dict(sys.modules, {"aqt": fake_aqt, "aqt.qt": fake_qt}):
+                open_settings_dialog(None, mgr, PACKAGE_ID)
+
     def test_dialog_375pt_layout_conflict_locks_all_controls_and_never_closes_on_save_conflict(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

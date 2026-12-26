@@ -358,6 +358,10 @@ def open_settings_dialog(
         lbl.setMinimumWidth(0)
         return lbl
 
+    class _TouchCheckBox(QCheckBox):
+        def hitButton(self, point: Any) -> bool:
+            return self.rect().contains(point)
+
     def _configure_combo(combo: Any) -> Any:
         combo.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
         combo.setMinimumWidth(0)
@@ -443,7 +447,13 @@ def open_settings_dialog(
             return "In More"
         return "Hidden"
 
-    def _refresh_ui() -> None:
+    def _refresh_width_hint() -> None:
+        hint = ctrl.mobile_width_hint if ctrl.active_profile == "mobile" else None
+        width_hint_label.setVisible(bool(hint))
+        width_hint_label.setText(hint or "")
+        width_hint_label.setStyleSheet("color: #b26a00; padding: 4px;" if hint else "")
+
+    def _refresh_ui(focus_key: str = "") -> None:
         ro = ctrl.is_read_only
         editable = ctrl.is_editable
         if ro:
@@ -475,11 +485,11 @@ def open_settings_dialog(
         reload_btn.setEnabled(True)
         cancel_btn.setEnabled(True)
 
-        hint = ctrl.mobile_width_hint if ctrl.active_profile == "mobile" else None
-        width_hint_label.setVisible(bool(hint))
-        width_hint_label.setText(hint or "")
-        width_hint_label.setStyleSheet("color: #b26a00; padding: 4px;" if hint else "")
-
+        _refresh_width_hint()
+        if focus_key:
+            # Detaching a focused row otherwise walks Qt focus down every remaining row.
+            position = scroll.verticalScrollBar().value()
+            scroll.setFocus()
         _clear_layout(content)
 
         # Global profile mode
@@ -502,7 +512,7 @@ def open_settings_dialog(
 
         def _on_profile_changed(_i: int) -> None:
             ctrl.active_profile = str(ep_combo.currentData())  # type: ignore[assignment]
-            _refresh_ui()
+            _refresh_ui("profile")
 
         ep_combo.currentIndexChanged.connect(_on_profile_changed)
         content.addWidget(ep_label)
@@ -516,7 +526,7 @@ def open_settings_dialog(
             ("selection_dimming", "Selection dimming"),
             ("confirm_delete", "Confirm before deleting"),
         ):
-            cb = QCheckBox(title, container)
+            cb = _TouchCheckBox(title, container)
             cb.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
             cb.setMinimumWidth(0)
             cb.setChecked(bool(prof[key]))
@@ -530,7 +540,7 @@ def open_settings_dialog(
             d_combo.addItem(text, val)
         d_combo.setCurrentIndex(max(0, d_combo.findData(prof["density"])))
         d_combo.setEnabled(editable)
-        d_combo.currentIndexChanged.connect(lambda _i: (ctrl.update_option("density", str(d_combo.currentData())), _refresh_ui()))
+        d_combo.currentIndexChanged.connect(lambda _i: (ctrl.update_option("density", str(d_combo.currentData())), _refresh_width_hint()))
         content.addWidget(_configure_label(QLabel("Density", container)))
         content.addWidget(d_combo)
 
@@ -554,24 +564,25 @@ def open_settings_dialog(
             gc.setCurrentIndex(0 if prof["group_modes"][gid] == "dropdown" else 1)
             gc.setEnabled(editable)
             gc.currentIndexChanged.connect(
-                lambda _i, g=gid, c=gc: (ctrl.update_group_mode(g, str(c.currentData())), _refresh_ui())
+                lambda _i, g=gid, c=gc: (ctrl.update_group_mode(g, str(c.currentData())), _refresh_width_hint())
             )
             content.addWidget(gc)
 
         # Utility buttons
         copy_btn = _configure_button(QPushButton("Copy Desktop to Mobile", container))
         copy_btn.setEnabled(editable)
-        copy_btn.clicked.connect(lambda: (ctrl.copy_desktop_to_mobile(), _refresh_ui()))
+        copy_btn.clicked.connect(lambda: (ctrl.copy_desktop_to_mobile(), _refresh_ui("copy")))
         content.addWidget(copy_btn)
 
         reset_btn = _configure_button(QPushButton("Reset Profile to Defaults", container))
         reset_btn.setEnabled(editable)
-        reset_btn.clicked.connect(lambda: (ctrl.reset_active_profile(), _refresh_ui()))
+        reset_btn.clicked.connect(lambda: (ctrl.reset_active_profile(), _refresh_ui("reset")))
         content.addWidget(reset_btn)
 
         # Ordered list of both group anchors and action items (two-line stacked cards, zero drag-and-drop).
         content.addWidget(_configure_label(QLabel("Toolbar Order & Placement", container)))
         order: list[str] = list(prof["order"])
+        focus_targets = {"profile": ep_combo, "copy": copy_btn, "reset": reset_btn}
         for idx, token in enumerate(order):
             if token not in GROUP_SPECS and token not in ACTION_SPECS:
                 continue
@@ -600,7 +611,7 @@ def open_settings_dialog(
                 st_combo.setCurrentIndex(max(0, st_combo.findData(prof["item_states"][token])))
                 st_combo.setEnabled(editable)
                 st_combo.currentIndexChanged.connect(
-                    lambda _i, aid=token, c=st_combo: (ctrl.update_item_state(aid, str(c.currentData())), _refresh_ui())
+                    lambda _i, aid=token, c=st_combo: (ctrl.update_item_state(aid, str(c.currentData())), _refresh_width_hint())
                 )
                 controls_row.addWidget(st_combo, 1)
             else:
@@ -610,18 +621,24 @@ def open_settings_dialog(
             up_btn.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
             up_btn.setFixedWidth(ORDER_MOVE_BTN_WIDTH_PT)
             up_btn.setEnabled(editable and idx > 0)
-            up_btn.clicked.connect(lambda _c=False, t=token: (ctrl.move_item(t, "up"), _refresh_ui()))
+            up_btn.clicked.connect(lambda _c=False, t=token: (ctrl.move_item(t, "up"), _refresh_ui(f"up:{t}")))
 
             down_btn = QPushButton("Down", row_card)
             down_btn.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
             down_btn.setFixedWidth(ORDER_MOVE_BTN_WIDTH_PT)
             down_btn.setEnabled(editable and idx < len(order) - 1)
-            down_btn.clicked.connect(lambda _c=False, t=token: (ctrl.move_item(t, "down"), _refresh_ui()))
+            down_btn.clicked.connect(lambda _c=False, t=token: (ctrl.move_item(t, "down"), _refresh_ui(f"down:{t}")))
+            focus_targets[f"up:{token}"] = up_btn if idx else down_btn
+            focus_targets[f"down:{token}"] = down_btn if idx < len(order) - 1 else up_btn
 
             controls_row.addWidget(up_btn)
             controls_row.addWidget(down_btn)
             card_layout.addLayout(controls_row)
             content.addWidget(row_card)
+
+        if focus_key:
+            focus_targets[focus_key].setFocus()
+            scroll.verticalScrollBar().setValue(position)
 
     def _on_replace_clicked() -> None:
         if not ctrl.can_replace_protected or ctrl.last_conflict:
