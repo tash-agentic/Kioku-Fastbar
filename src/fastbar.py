@@ -69,12 +69,20 @@ from aqt.utils import tooltip  # type: ignore[import-not-found]
 from . import qtawesome as qta
 from .actions import (
     DeleteCoordinator,
+    FLAG_SWATCH_COLORS,
+    ViewCycleController,
+    _default_reveal_table_and_focus,
     compute_action_state,
     compute_dropdown_enabled,
     compute_presence_map,
+    get_flag_labels,
     is_qt_deleted,
     make_qt_app_env,
     resolve_native_action,
+    trigger_clear_flag,
+    trigger_clear_selection,
+    trigger_flag_action,
+    trigger_preview,
     trigger_toggle_bury,
     trigger_toggle_sidebar,
 )
@@ -90,12 +98,13 @@ from .config import (
 )
 from .platform import detect_environment, resolve_profile
 from .toolbar import (
-    SIZE_PRESET_ICON_PT,
     OwnedToolbarItems,
     build_toolbar_qss,
     compute_render_signature,
     dispose_toolbar_items,
+    effective_icon_size_pt,
     populate_toolbar_slots,
+    theme_colors,
 )
 
 logger = logging.getLogger(__name__)
@@ -276,6 +285,7 @@ class BrowserToolbarController:
         self._app_env = make_qt_app_env()
         self.delete_coordinator = DeleteCoordinator(browser, app_env=self._app_env)
         self._operation_pending = False
+        self.view_cycle = ViewCycleController()
         self._event_filter: Optional[_BrowserEventFilter] = None
         self._user_visible: Optional[bool] = None
         self._user_toggled_after_show: bool = False
@@ -286,6 +296,9 @@ class BrowserToolbarController:
         self._last_signature: Optional[tuple[Any, ...]] = None
         self._active_profile: str = "desktop"
         self._proxies: dict[str, Any] = {}
+        self._menu_proxy_ids: set[str] = set()
+        self._flag_labels: dict[int, str] = {}
+        self._watched_preview: Any = None
         self._dropdowns: dict[str, tuple[Any, tuple[str, ...]]] = {}
         self._proxy_enabled: dict[str, bool] = {}
         self._owned_items: OwnedToolbarItems = OwnedToolbarItems()
@@ -432,14 +445,18 @@ class BrowserToolbarController:
             self.delete_coordinator.on_focus_changed(old, new, browser)
 
     def _on_focus_window_changed(self, _window: Any) -> None:
-        browser = self._browser()
+        browser = self._live_browser()
         if browser is not None:
             app = QApplication.instance()
             active = app.activeWindow() if app is not None and hasattr(app, "activeWindow") else None
             self.delete_coordinator.on_active_window_changed(active, browser)
+            self.sync_action_proxy("preview")
 
     def _on_selection_changed(self, *_args: Any) -> None:
         self.delete_coordinator.on_selection_or_row_changed()
+        browser = self._live_browser()
+        if browser is not None:
+            self.view_cycle.reconcile(browser)
         self.refresh_all_states()
 
     def _on_browser_destroyed(self, *_args: Any) -> None:
@@ -508,6 +525,7 @@ class BrowserToolbarController:
             self.toolbar.setVisible(self._user_visible)
         elif redocked and self._user_visible is not None:
             self.toolbar.setVisible(self._user_visible)
+        self.view_cycle.reconcile(browser)
         self.refresh_all_states()
 
     def toggle_visibility(self) -> None:
@@ -518,6 +536,7 @@ class BrowserToolbarController:
         self.toolbar.setVisible(self._user_visible)
 
     def _disconnect_native_signals(self) -> None:
+        self._watch_preview(None)
         for sig, slot in self._native_connections:
             try:
                 sig.disconnect(slot)
@@ -528,6 +547,7 @@ class BrowserToolbarController:
     def _dispose_toolbar_items(self) -> None:
         dispose_toolbar_items(self.toolbar, self._owned_items, is_deleted=is_qt_deleted)
         self._proxies.clear()
+        self._menu_proxy_ids.clear()
         self._dropdowns.clear()
         self._proxy_enabled.clear()
 
@@ -541,12 +561,16 @@ class BrowserToolbarController:
         active_profile = self._resolve_active_profile(browser)
         profile_cfg = _CURRENT_CONFIG["profiles"][active_profile]
         night_mode = _is_night_mode()
-        presence_map = compute_presence_map(browser, include_pr2=False)
+        presence_map = compute_presence_map(browser, include_pr2=True)
+        flag_labels_map = get_flag_labels(mw, include_defaults=False)
+        self._flag_labels = flag_labels_map
+        flag_labels_sig = tuple(sorted(flag_labels_map.items()))
         sig = compute_render_signature(
             active_profile=active_profile,
             profile_config=profile_cfg,
             night_mode=night_mode,
             presence_map=presence_map,
+            flag_labels=flag_labels_sig,
         )
         if not force and sig == self._last_signature:
             return
@@ -563,7 +587,7 @@ class BrowserToolbarController:
             density = str(profile_cfg.get("density", "full_labels"))
             size_preset = str(profile_cfg.get("size_preset", "medium"))
             selection_dimming = bool(profile_cfg.get("selection_dimming", True))
-            icon_pt = SIZE_PRESET_ICON_PT.get(size_preset, 16)
+            icon_pt = effective_icon_size_pt(density, size_preset)
             tb.setIconSize(QSize(icon_pt, icon_pt))
             if density == "compact":
                 tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
@@ -578,7 +602,10 @@ class BrowserToolbarController:
                 )
             )
 
-            slots = resolve_toolbar_slots(profile_cfg, presence_map, fallback_action_id="toggle_fastbar")
+            slots = resolve_toolbar_slots(profile_cfg, presence_map, fallback_action_id="fastbar_settings")
+            override_labels = {f"flag_{i}": lbl for i, lbl in flag_labels_map.items()}
+            dis_color = theme_colors(night_mode)["fg_disabled"]
+            override_colors = {f"flag_{i}": (FLAG_SWATCH_COLORS[i], dis_color) for i in range(1, 8)}
 
             def _instant_popup(btn: Any) -> None:
                 if hasattr(btn, "setPopupMode"):
@@ -601,11 +628,16 @@ class BrowserToolbarController:
                 action_factory=lambda parent, text: QAction(text, parent),
                 menu_factory=lambda parent: QMenu(parent),
                 on_trigger_action=self.trigger_action,
-                on_before_menu_show=lambda _gid: self.refresh_all_dropdowns(),
+                on_before_menu_show=lambda _gid: self.refresh_all_states(),
                 instant_popup_setter=_instant_popup,
                 no_focus_setter=_no_focus,
+                override_labels=override_labels,
+                override_colors=override_colors,
                 owned_items=new_owned,
             )
+            self._menu_proxy_ids = {
+                mid for _group_act, member_ids in self._dropdowns.values() for mid in member_ids
+            }
 
             # Wire native_action.changed signals -> authoritative evaluator.
             for aid in self._proxies:
@@ -618,28 +650,74 @@ class BrowserToolbarController:
                     except Exception as exc:
                         logger.warning("Kioku Fastbar: failed to connect native.changed for %s: %s", aid, exc)
 
+            # Connect form.menuFlag.menuAction().changed so flag enablement stays authoritative.
+            menu_flag = getattr(getattr(browser, "form", None), "menuFlag", None)
+            menu_flag_act = menu_flag.menuAction() if menu_flag is not None and hasattr(menu_flag, "menuAction") else None
+            if menu_flag_act is not None and hasattr(menu_flag_act, "changed"):
+                try:
+                    menu_flag_act.changed.connect(self._on_flag_menu_changed)
+                    self._native_connections.append((menu_flag_act.changed, self._on_flag_menu_changed))
+                except Exception as exc:
+                    logger.warning("Kioku Fastbar: failed to connect menuFlag.changed: %s", exc)
+
             self.refresh_all_states()
         finally:
             self._rebuilding = False
 
+    def _on_flag_menu_changed(self) -> None:
+        for i in range(1, 8):
+            self.sync_action_proxy(f"flag_{i}")
+        self.sync_action_proxy("flag_clear")
+
+    def _watch_preview(self, preview: Any) -> None:
+        if preview is self._watched_preview:
+            return
+        old, self._watched_preview = self._watched_preview, None
+        if old is not None and not is_qt_deleted(old):
+            try:
+                old.finished.disconnect(self._on_preview_finished)
+            except (RuntimeError, TypeError) as exc:
+                logger.debug("Kioku Fastbar: Preview already disconnected: %s", exc)
+        if preview is not None and not is_qt_deleted(preview) and hasattr(preview, "finished"):
+            preview.finished.connect(self._on_preview_finished)
+            self._watched_preview = preview
+
+    def _on_preview_finished(self, *_args: Any) -> None:
+        # Let Anki clear Browser._previewer before evaluating the action.
+        ref = weakref.ref(self)
+        def refresh() -> None:
+            ctrl = ref()
+            if ctrl is not None:
+                ctrl.sync_action_proxy("preview")
+        QTimer.singleShot(0, refresh)
+
+    def _apply_proxy_state(self, action_id: str, proxy: Any, state: Any) -> None:
+        if action_id == "preview":
+            self._watch_preview(getattr(self._browser(), "_previewer", None))
+        proxy.setEnabled(bool(state.enabled))
+        proxy.setCheckable(bool(state.checkable))
+        if state.checkable:
+            proxy.setChecked(bool(state.checked))
+        if state.tooltip:
+            proxy.setToolTip(state.tooltip)
+        if state.text:
+            density = str(_CURRENT_CONFIG["profiles"][self._active_profile].get("density", "full_labels"))
+            if action_id in self._menu_proxy_ids or density == "full_labels":
+                proxy.setText(state.text)
+        self._proxy_enabled[action_id] = bool(state.enabled)
+
     def sync_action_proxy(self, action_id: str) -> None:
         if self._syncing_proxy or self._cleaned_up:
             return
-        browser = self._browser()
+        browser = self._live_browser()
         proxy = self._proxies.get(action_id)
         if browser is None or proxy is None or is_qt_deleted(proxy):
             return
         self._syncing_proxy = True
         try:
             native = resolve_native_action(browser, action_id)
-            state = compute_action_state(action_id, browser, native_action=native)
-            proxy.setEnabled(bool(state.enabled))
-            proxy.setCheckable(bool(state.checkable))
-            if state.checkable:
-                proxy.setChecked(bool(state.checked))
-            if state.tooltip:
-                proxy.setToolTip(state.tooltip)
-            self._proxy_enabled[action_id] = bool(state.enabled)
+            state = compute_action_state(action_id, browser, native_action=native, flag_labels=self._flag_labels)
+            self._apply_proxy_state(action_id, proxy, state)
             self.refresh_all_dropdowns()
         finally:
             self._syncing_proxy = False
@@ -662,21 +740,24 @@ class BrowserToolbarController:
                 if is_qt_deleted(proxy):
                     continue
                 native = resolve_native_action(browser, aid)
-                state = compute_action_state(aid, browser, native_action=native)
-                proxy.setEnabled(bool(state.enabled))
-                proxy.setCheckable(bool(state.checkable))
-                if state.checkable:
-                    proxy.setChecked(bool(state.checked))
-                if state.tooltip:
-                    proxy.setToolTip(state.tooltip)
-                self._proxy_enabled[aid] = bool(state.enabled)
+                state = compute_action_state(aid, browser, native_action=native, flag_labels=self._flag_labels)
+                self._apply_proxy_state(aid, proxy, state)
             self.refresh_all_dropdowns()
         finally:
             self._syncing_proxy = False
 
+    def _reveal_table_for_delete(self, browser: Any) -> None:
+        table_pane, _ = self.view_cycle._get_panes(browser)
+        if table_pane is not None and not table_pane.isVisible():
+            self.view_cycle.requested_mode = "split"
+        _default_reveal_table_and_focus(browser)
+
     def trigger_action(self, action_id: str) -> None:
         browser = self._browser()
         if browser is None or self._cleaned_up:
+            return
+        if action_id == "fastbar_settings":
+            _open_guarded_json_dialog(browser)
             return
         if action_id == "toggle_fastbar":
             self.toggle_visibility()
@@ -688,6 +769,27 @@ class BrowserToolbarController:
             trigger_toggle_bury(browser)
             self.refresh_all_states()
             return
+        if action_id == "flag_clear":
+            trigger_clear_flag(browser)
+            self.refresh_all_states()
+            return
+        spec = ACTION_SPECS.get(action_id)
+        if spec is not None and spec.flag_index is not None:
+            trigger_flag_action(browser, spec.flag_index)
+            self.refresh_all_states()
+            return
+        if action_id == "preview":
+            trigger_preview(browser)
+            self.refresh_all_states()
+            return
+        if action_id == "view_cycle":
+            self.view_cycle.cycle(browser, show_tooltip=lambda msg: tooltip(msg, parent=browser))
+            self.refresh_all_states()
+            return
+        if action_id == "clear_selection":
+            trigger_clear_selection(browser)
+            self.refresh_all_states()
+            return
         if action_id == "delete_note":
             profile_cfg = _CURRENT_CONFIG["profiles"][self._active_profile]
             confirm = bool(profile_cfg.get("confirm_delete", False))
@@ -695,9 +797,13 @@ class BrowserToolbarController:
                 browser,
                 confirm_delete=confirm,
                 show_tooltip=lambda msg: tooltip(msg, parent=browser),
-                layout_snapshotter=_snapshot_browser_layout,
-                layout_restorer=_restore_browser_layout,
-                reconciler=lambda _b: self.refresh_all_states(),
+                layout_snapshotter=lambda b: (self.view_cycle.requested_mode, _snapshot_browser_layout(b)),
+                layout_revealer=self._reveal_table_for_delete,
+                layout_restorer=lambda b, snap: (
+                    setattr(self.view_cycle, "requested_mode", snap[0]),
+                    _restore_browser_layout(b, snap[1]) if snap[1] is not None else None,
+                ),
+                reconciler=lambda b: (self.view_cycle.reconcile(b), self.refresh_all_states()),
             )
             return
         native = resolve_native_action(browser, action_id)
@@ -794,7 +900,7 @@ def _on_browser_menus_did_init(browser: Any) -> None:
     toggle_act.triggered.connect(lambda _checked=False, b=browser: _toggle_for_browser(b))
     menu_view.addAction(toggle_act)
 
-    config_act = QAction("Fastbar Config...", browser)
+    config_act = QAction("Fastbar Settings...", browser)
     config_act.setObjectName(VIEW_CONFIG_OBJ)
     config_act.triggered.connect(lambda _checked=False, b=browser: _open_guarded_json_dialog(b))
     menu_view.addAction(config_act)
@@ -816,9 +922,16 @@ def _on_browser_will_show(browser: Any) -> None:
 
 def _on_browser_did_change_row(browser: Any) -> None:
     ctrl = _CONTROLLERS.get(browser)
-    if ctrl is not None:
+    if ctrl is not None and ctrl._live_browser() is not None:
         ctrl.delete_coordinator.on_selection_or_row_changed()
+        # Synchronous B4 reconciliation (no timers, no event pumping) before returning to Qt.
+        ctrl.view_cycle.reconcile(browser)
         ctrl.refresh_all_states()
+
+
+def _on_flag_label_did_change(*_args: Any) -> None:
+    for ctrl in list(_CONTROLLERS.values()):
+        ctrl.rebuild(force=True)
 
 
 def _on_undo_state_did_change(*_args: Any) -> None:
@@ -840,7 +953,9 @@ def _deferred_op_refresh(ctrl_ref: weakref.ReferenceType[BrowserToolbarControlle
     if ctrl is None:
         return
     ctrl._operation_pending = False
-    if ctrl._live_browser() is not None:
+    browser = ctrl._live_browser()
+    if browser is not None:
+        ctrl.view_cycle.reconcile(browser)
         ctrl.refresh_all_states()
 
 
@@ -883,5 +998,7 @@ def init_addon() -> None:
         gui_hooks.operation_did_execute.append(_on_operation_did_execute)
     if hasattr(gui_hooks, "theme_did_change"):
         gui_hooks.theme_did_change.append(_on_theme_did_change)
+    if hasattr(gui_hooks, "flag_label_did_change"):
+        gui_hooks.flag_label_did_change.append(_on_flag_label_did_change)
     if hasattr(gui_hooks, "profile_will_close"):
         gui_hooks.profile_will_close.append(_on_profile_will_close)
