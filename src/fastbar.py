@@ -39,28 +39,22 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import sys
 import weakref
-from typing import Any, Callable, Optional
+from typing import Any, Optional
 
 from aqt import gui_hooks, mw  # type: ignore[import-not-found]
 from aqt.qt import (  # type: ignore[import-not-found]
     QAction,
     QApplication,
-    QDialog,
-    QDialogButtonBox,
     QEvent,
-    QLabel,
     QMenu,
     QObject,
-    QPlainTextEdit,
     QSize,
     QTimer,
     QToolBar,
     QToolButton,
-    QVBoxLayout,
     Qt,
 )
 from aqt.theme import theme_manager  # type: ignore[import-not-found]
@@ -87,15 +81,13 @@ from .actions import (
 )
 from .config import (
     ACTION_SPECS,
-    ConfigClassification,
     LEGACY_PACKAGE_ID,
     default_config,
-    inspect_current_state,
     load_startup_config,
-    parse_and_save_json_config,
     resolve_toolbar_slots,
 )
 from .platform import detect_environment, resolve_profile
+from .settings_dialog import open_settings_dialog
 from .toolbar import (
     OwnedToolbarItems,
     build_toolbar_qss,
@@ -154,93 +146,24 @@ def get_view_menu(browser: Any) -> Any:
     return menubar.addMenu("&View")
 
 
-def _open_guarded_json_dialog(parent: Optional[Any] = None) -> None:
-    """PR 1–2 functional Fastbar-managed Guarded JSON Config Dialog.
-
-    Always inspects live disk state directly (never calls ``getConfig()``) and
-    routes every save through ``parse_and_save_json_config`` / ``save_config``.
-    """
+def _open_settings_dialog(parent: Optional[Any] = None) -> None:
+    """Open live touch-friendly ``FastbarSettingsDialog`` on all entry points."""
     addon_id = _resolve_active_addon_id()
-    cls: ConfigClassification = inspect_current_state(mw.addonManager, addon_id)
-    opened_revision = cls.revision
-    opened_source = cls.source_revision
-
-    dlg = QDialog(parent or mw)
-    dlg.setWindowTitle("Kioku Fastbar Configuration (Guarded JSON)")
-    dlg.resize(620, 520)
-    layout = QVBoxLayout(dlg)
-
-    is_writable = cls.tier == "writable"
-    banner = QLabel(dlg)
-    banner.setWordWrap(True)
-    if not is_writable:
-        banner.setText(
-            f"Read-only ({cls.tier}: {cls.reason}). "
-            f"{cls.warning or 'Automatic and interactive writes are disabled to protect your metadata.'}"
-        )
-        banner.setStyleSheet("background-color: #5c2d2d; color: #ffffff; padding: 8px; border-radius: 4px;")
-    else:
-        banner.setText(
-            f"Editing Kioku Fastbar v2 JSON configuration ({cls.reason}). "
-            "Saves verify exact meta.json bytes before writing."
-        )
-        banner.setStyleSheet("padding: 4px;")
-    layout.addWidget(banner)
-
-    status_label = QLabel("", dlg)
-    status_label.setWordWrap(True)
-    layout.addWidget(status_label)
-
-    editor = QPlainTextEdit(dlg)
-    editor.setPlainText(json.dumps(cls.config, indent=2))
-    editor.setReadOnly(not is_writable)
-    layout.addWidget(editor, 1)
-
-    buttons = QDialogButtonBox(dlg)
-    restore_btn = buttons.addButton("Restore Defaults", QDialogButtonBox.ButtonRole.ResetRole)
-    save_btn = buttons.addButton(QDialogButtonBox.StandardButton.Save)
-    cancel_btn = buttons.addButton(QDialogButtonBox.StandardButton.Cancel)
-    restore_btn.setEnabled(is_writable)
-    save_btn.setEnabled(is_writable)
-    layout.addWidget(buttons)
-
-    def _on_restore() -> None:
-        if is_writable:
-            editor.setPlainText(json.dumps(default_config(), indent=2))
-            status_label.setText("Defaults loaded into editor (not yet saved).")
-
-    def _on_save() -> None:
-        res = parse_and_save_json_config(
-            mw.addonManager,
-            addon_id,
-            editor.toPlainText(),
-            expected=opened_revision,
-            source=opened_source,
-            resolve_addon_id=_resolve_active_addon_id,
-        )
-        if not res.saved:
-            status_label.setText(f"Save blocked ({res.reason}): {res.message}")
-            status_label.setStyleSheet("color: #c62828; padding: 4px;")
-            if res.conflict:
-                save_btn.setEnabled(False)
-                restore_btn.setEnabled(False)
-            return
-        if res.saved_config is not None:
-            _apply_new_config_to_all_browsers(res.saved_config)
-        dlg.accept()
-
-    restore_btn.clicked.connect(_on_restore)
-    save_btn.clicked.connect(_on_save)
-    cancel_btn.clicked.connect(dlg.reject)
-    dlg.exec()
+    open_settings_dialog(
+        parent or mw,
+        mw.addonManager,
+        addon_id,
+        resolve_addon_id=_resolve_active_addon_id,
+        on_saved_config=_apply_new_config_to_all_browsers,
+    )
 
 
 def on_addon_config_action() -> bool:
     """Registered via ``setConfigAction``; ALWAYS returns True to block ConfigEditor fallback."""
     try:
-        _open_guarded_json_dialog(mw)
+        _open_settings_dialog(mw)
     except Exception as exc:
-        logger.warning("Kioku Fastbar: error opening config dialog: %s", exc)
+        logger.warning("Kioku Fastbar: error opening settings dialog: %s", exc)
     return True
 
 
@@ -750,7 +673,7 @@ class BrowserToolbarController:
         if browser is None or self._cleaned_up:
             return
         if action_id == "fastbar_settings":
-            _open_guarded_json_dialog(browser)
+            _open_settings_dialog(browser)
             return
         if action_id == "toggle_fastbar":
             self.toggle_visibility()
@@ -894,7 +817,7 @@ def _on_browser_menus_did_init(browser: Any) -> None:
 
     config_act = QAction("Fastbar Settings...", browser)
     config_act.setObjectName(VIEW_CONFIG_OBJ)
-    config_act.triggered.connect(lambda _checked=False, b=browser: _open_guarded_json_dialog(b))
+    config_act.triggered.connect(lambda _checked=False, b=browser: _open_settings_dialog(b))
     menu_view.addAction(config_act)
 
 

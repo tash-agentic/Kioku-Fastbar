@@ -1258,3 +1258,160 @@ def mobile_default_fits_widths(
     """Return mapping of logical viewport width -> whether slots fit without overflow."""
     est = estimate_toolbar_width_pt(slots, density)
     return {w: est <= w for w in widths}
+
+
+# PR 3 pure-Python settings state mutation helpers (100% headless-testable).
+
+
+def _require_profile_name(profile_name: str) -> ProfileName:
+    if profile_name not in ("desktop", "mobile"):
+        raise ValueError(f"Unknown profile name: {profile_name!r}")
+    return profile_name  # type: ignore[return-value]
+
+
+def set_profile_mode(config: dict[str, Any], profile_mode: str) -> dict[str, Any]:
+    """Return updated config copy with validated global profile_mode."""
+    if profile_mode not in VALID_PROFILE_MODES:
+        raise ValueError(f"Invalid profile_mode: {profile_mode!r}")
+    out = normalize_config(config)
+    out["profile_mode"] = profile_mode
+    return out
+
+
+def set_profile_option(
+    config: dict[str, Any],
+    profile_name: str,
+    key: str,
+    value: Any,
+) -> dict[str, Any]:
+    """Return updated config copy with a single validated profile scalar option."""
+    pname = _require_profile_name(profile_name)
+    out = normalize_config(config)
+    prof = out["profiles"][pname]
+    if key in ("visible_by_default", "keyboard_auto_hide", "selection_dimming", "confirm_delete"):
+        if not isinstance(value, bool):
+            raise ValueError(f"Option {key!r} requires bool, got {type(value).__name__}")
+        prof[key] = value
+    elif key == "placement":
+        if value not in VALID_PLACEMENTS:
+            raise ValueError(f"Invalid placement: {value!r}")
+        prof[key] = value
+    elif key == "density":
+        if value not in VALID_DENSITIES:
+            raise ValueError(f"Invalid density: {value!r}")
+        prof[key] = value
+    elif key == "size_preset":
+        if value not in VALID_SIZE_PRESETS:
+            raise ValueError(f"Invalid size_preset: {value!r}")
+        prof[key] = value
+    else:
+        raise ValueError(f"Unknown profile option: {key!r}")
+    return out
+
+
+def allowed_item_states(action_id: str) -> tuple[str, ...]:
+    """Return 4 states for ordinary home groups and 3 states for group_more."""
+    spec = ACTION_SPECS[action_id]
+    if spec.home_group == "group_more":
+        return VALID_MORE_ITEM_STATES
+    return VALID_ORDINARY_ITEM_STATES
+
+
+def set_item_state(
+    config: dict[str, Any],
+    profile_name: str,
+    action_id: str,
+    new_state: str,
+) -> dict[str, Any]:
+    """Return updated config copy setting an action's item_state with 3/4-state enforcement."""
+    pname = _require_profile_name(profile_name)
+    if action_id not in ACTION_SPECS:
+        raise ValueError(f"Unknown action_id: {action_id!r}")
+    allowed = allowed_item_states(action_id)
+    if new_state == "grouped" and ACTION_SPECS[action_id].home_group == "group_more":
+        normalized_state = "more"
+    elif new_state in allowed:
+        normalized_state = new_state
+    else:
+        raise ValueError(f"Invalid state {new_state!r} for action {action_id!r} (allowed: {allowed})")
+    out = normalize_config(config)
+    out["profiles"][pname]["item_states"][action_id] = normalized_state
+    return out
+
+
+def move_order_item(
+    config: dict[str, Any],
+    profile_name: str,
+    token: str,
+    direction: Literal["up", "down"],
+) -> dict[str, Any]:
+    """Move a group anchor or action token one step up/down in order (safe at bounds)."""
+    pname = _require_profile_name(profile_name)
+    if direction not in ("up", "down"):
+        raise ValueError(f"Invalid direction: {direction!r}")
+    out = normalize_config(config)
+    order: list[str] = out["profiles"][pname]["order"]
+    if token not in order:
+        return out
+    idx = order.index(token)
+    target = idx - 1 if direction == "up" else idx + 1
+    if 0 <= target < len(order):
+        order[idx], order[target] = order[target], order[idx]
+    return out
+
+
+def set_group_mode(
+    config: dict[str, Any],
+    profile_name: str,
+    group_id: str,
+    mode: str,
+) -> dict[str, Any]:
+    """Return updated config copy setting a group's dropdown/individual mode."""
+    pname = _require_profile_name(profile_name)
+    if group_id not in GROUP_SPECS:
+        raise ValueError(f"Unknown group_id: {group_id!r}")
+    if mode not in VALID_GROUP_MODES:
+        raise ValueError(f"Invalid group mode: {mode!r}")
+    out = normalize_config(config)
+    out["profiles"][pname]["group_modes"][group_id] = mode
+    return out
+
+
+def copy_desktop_to_mobile(config: dict[str, Any]) -> dict[str, Any]:
+    """Return updated config copy with Desktop profile copied onto Mobile."""
+    out = normalize_config(config)
+    out["profiles"]["mobile"] = copy.deepcopy(out["profiles"]["desktop"])
+    return out
+
+
+def reset_profile_to_defaults(config: dict[str, Any], profile_name: str) -> dict[str, Any]:
+    """Return updated config copy resetting only the specified profile to defaults."""
+    pname = _require_profile_name(profile_name)
+    out = normalize_config(config)
+    out["profiles"][pname] = default_profile(pname)
+    return out
+
+
+def estimate_mobile_layout_width(
+    config: dict[str, Any],
+    presence_map: Optional[dict[str, bool]] = None,
+) -> int:
+    """Estimate mobile toolbar logical width from current draft config."""
+    norm = normalize_config(config)
+    mobile_cfg = norm["profiles"]["mobile"]
+    pm = presence_map if presence_map is not None else {aid: (ACTION_SPECS[aid].binding_kind != "sibling") for aid in ACTION_IDS}
+    slots = resolve_toolbar_slots(mobile_cfg, pm, fallback_action_id="fastbar_settings")
+    return estimate_toolbar_width_pt(slots, str(mobile_cfg.get("density", "short_labels")))
+
+
+def mobile_width_warning(
+    config: dict[str, Any],
+    presence_map: Optional[dict[str, bool]] = None,
+    *,
+    target_width_pt: int = 375,
+) -> Optional[str]:
+    """Return concise non-blocking warning when estimated Mobile width exceeds target_width_pt."""
+    est = estimate_mobile_layout_width(config, presence_map)
+    if est > target_width_pt:
+        return f"Estimated mobile width ({est} pt) exceeds {target_width_pt} pt — items may overflow on narrow phones."
+    return None
