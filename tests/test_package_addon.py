@@ -1,0 +1,85 @@
+# -*- coding: utf-8 -*-
+"""PR 4 packaging and B5 archive license regression tests."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import unittest
+import zipfile
+from pathlib import Path
+
+from tools.package_addon import ALLOWLIST, FORBIDDEN_NAMES, FORBIDDEN_PREFIXES, FORBIDDEN_SUFFIXES, build_package
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+# Fixed canonical reference digests (never derived from files under test).
+CANONICAL_AGPL_V3_LF_SHA256 = "8486a10c4393cee1c25392769ddd3b2d6c242d6ec7928e1414efff7dfb2f07ef"
+CANONICAL_AGPL_V3_LINES = 661
+CANONICAL_OFL_1_1_LF_SHA256 = "8eea8287e5876b539670cadb82e99f9a7afddec6f6730811be1daf25d2e9bcfd"
+
+
+class TestPackageAddonB5(unittest.TestCase):
+    def test_flat_zip_allowlist_exclusions_and_licenses(self) -> None:
+        archive = build_package()
+        self.assertTrue(archive.is_file())
+        self.assertEqual(archive.name, "kioku_fastbar_v3.0.0.ankiaddon")
+
+        with zipfile.ZipFile(archive, "r") as zf:
+            names = zf.namelist()
+            # Exactly 21 unique files matching ALLOWLIST; zero src/ prefix or duplicates.
+            self.assertEqual(len(names), len(ALLOWLIST))
+            self.assertEqual(len(set(names)), len(names))
+            self.assertEqual(set(names), set(ALLOWLIST))
+            for n in names:
+                self.assertFalse(any(n.startswith(p) for p in FORBIDDEN_PREFIXES), f"Forbidden prefix: {n}")
+                self.assertNotIn(Path(n).name, FORBIDDEN_NAMES, f"Forbidden name: {n}")
+                self.assertFalse(n.endswith(FORBIDDEN_SUFFIXES), f"Forbidden suffix: {n}")
+
+            # Manifest and config JSON are valid.
+            manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+            self.assertEqual(manifest["package"], "kioku_fastbar")
+            self.assertEqual(manifest["human_version"], "3.0.0")
+            self.assertNotIn("conflicts", manifest)
+            cfg = json.loads(zf.read("config.json").decode("utf-8"))
+            self.assertEqual(cfg["schema_version"], 2)
+
+            # Exactly one root LICENSE__AGPL.txt matching source bytes AND canonical digest.
+            agpl_entries = [n for n in names if n.endswith("LICENSE__AGPL.txt")]
+            self.assertEqual(agpl_entries, ["LICENSE__AGPL.txt"])
+            archived_agpl_bytes = zf.read("LICENSE__AGPL.txt")
+            source_agpl_bytes = (REPO_ROOT / "src" / "LICENSE__AGPL.txt").read_bytes()
+            self.assertEqual(archived_agpl_bytes, source_agpl_bytes)
+            agpl_norm = archived_agpl_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+            self.assertEqual(len(agpl_norm.splitlines()), CANONICAL_AGPL_V3_LINES)
+            self.assertEqual(hashlib.sha256(agpl_norm.encode("utf-8")).hexdigest(), CANONICAL_AGPL_V3_LF_SHA256)
+
+            # Unchanged QtAwesome MIT license.
+            self.assertEqual(
+                zf.read("qtawesome/LICENSE__qtawesome.txt"),
+                (REPO_ROOT / "src" / "qtawesome" / "LICENSE__qtawesome.txt").read_bytes(),
+            )
+
+            # SIL OFL 1.1 with BOTH Font Awesome 4.7.0 AND Elusive Icons notices.
+            ofl_norm = zf.read("qtawesome/fonts/LICENSE__OFL.txt").decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+            self.assertIn("Font Awesome 4.7.0", ofl_norm)
+            self.assertIn("Dave Gandy", ofl_norm)
+            self.assertIn("Elusive Icons", ofl_norm)
+            self.assertIn("Team Redux", ofl_norm)
+            marker = "SIL OPEN FONT LICENSE\n\nVersion 1.1"
+            ofl_body = ofl_norm[ofl_norm.index(marker):]
+            self.assertEqual(hashlib.sha256(ofl_body.encode("utf-8")).hexdigest(), CANONICAL_OFL_1_1_LF_SHA256)
+
+            # Archived header retains v3-or-later grant & both notices identify modification and date.
+            fastbar_hdr = zf.read("fastbar.py").decode("utf-8")[:2600]
+            config_md = zf.read("config.md").decode("utf-8")
+            self.assertIn("version 3 or later", fastbar_hdr)
+            for doc in (fastbar_hdr, config_md):
+                self.assertRegex(doc, r"2026-\d{2}-\d{2}")
+                self.assertIn("Kioku Fastbar", doc)
+                self.assertIn("LICENSE__AGPL.txt", doc)
+                self.assertIn("LICENSE__OFL.txt", doc)
+
+
+if __name__ == "__main__":
+    unittest.main()
