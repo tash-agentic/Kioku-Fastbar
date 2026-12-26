@@ -1,392 +1,887 @@
 # -*- coding: utf-8 -*-
 #
-# Fastbar with nightmode support: an Anki 2.1 add-on adds a toolbar and toggle the sidebar
-# in the Card Browser of Anki 2.1.
+# Kioku Fastbar: an Anki Browser toolbar add-on for Desktop Anki 26.x and Kioku iOS.
 #
-# GitHub: https://github.com/AnKingMed/Fastbar-with-nightmode-support
-# 
-# License: GNU AGPL, version 3 or later; http://www.gnu.org/copyleft/agpl.html
+# Modification Notice (2026-12-26):
+#   This is a modified fork ("kioku_fastbar", v3.0.0) of upstream
+#   "Fastbar with nightmode support" (46611790, v2.13). Changes include:
+#   - Independent Qt 6 proxy QAction engine (no mutation of native/sibling QActions)
+#   - schema_version: 2 Desktop/Mobile profiles with direct meta.json inspection,
+#     protection tiers, and single revision-checked save_config() write gate
+#   - Non-destructive read-only migration from legacy package 46611790
+#   - Guarded JSON Config Dialog consumed via setConfigAction (always returns True)
+#   - Native theme_manager.night_mode & gui_hooks.theme_did_change reactivity
+#   - Hardened Delete Note lifecycle, ownership, and actual table-focus guards
+#   - Bundled complete GNU AGPL v3 and SIL OFL 1.1 license notices
+#
+# License: GNU AGPL, version 3 or later; see bundled LICENSE__AGPL.txt
+#          (also http://www.gnu.org/copyleft/agpl.html).
+#
+# Upstream Fastbar GitHub: https://github.com/AnKingMed/Fastbar-with-nightmode-support
 #
 # Copyright: 2017 Luminous Spice <luminous.spice@gmail.com>
 #                  (https://github.com/luminousspice/anki-addons/)
 #            2020+ ijgnd
 #            2020+ The AnKing (https://www.ankingmed.com/)
+#            2020+ Glutanimate (compact mode concept)
+#            2026 tash-agentic (Kioku Fastbar v3.0.0 modifications)
 #
-#
-# Third party softwares used with Fastbar:
+# Third-party software bundled with Kioku Fastbar:
 #     QtAwesome 1.1.1 (slightly modified for this add-on)
-#         Copyright © 2015–2021 Spyder Project Contributors
-#         Released under the MIT License.
-#         https://github.com/spyder-ide/qtawesome/blob/master/LICENSE.txt
-#         The Font Awesome is licensed under the SIL Open Font License.
+#         Copyright (c) 2015-2021 Spyder Project Contributors
+#         Released under the MIT License (qtawesome/LICENSE__qtawesome.txt).
+#     Font Awesome 4.7.0 (fontawesome4.7-webfont.ttf)
+#         Copyright (c) 2016 Dave Gandy (http://fontawesome.io)
+#         Licensed under the SIL Open Font License 1.1 (qtawesome/fonts/LICENSE__OFL.txt).
+#     Elusive Icons (elusiveicons-webfont.ttf)
+#         Elusive Icons by Team Redux (http://elusiveicons.com)
+#         Licensed under the SIL Open Font License 1.1 (qtawesome/fonts/LICENSE__OFL.txt).
 
-import os
+from __future__ import annotations
 
-def get_anki_version():
-    try:
-        # 2.1.50+ because of bdd5b27715bb11e4169becee661af2cb3d91a443, https://github.com/ankitects/anki/pull/1451
-        from anki.utils import point_version
-    except:
-        try:
-            # introduced with 66714260a3c91c9d955affdc86f10910d330b9dd in 2020-01-19, should be in 2.1.20+
-            from anki.utils import pointVersion
-        except:
-            # <= 2.1.19
-            from anki import version as anki_version
-            return int(anki_version.split(".")[-1]) 
-        else:
-            return pointVersion()
-    else:
-        return point_version()
-anki_21_version = get_anki_version()
+import json
+import logging
+import sys
+import weakref
+from typing import Any, Callable, Optional
 
-
-from aqt.qt import (
+from aqt import gui_hooks, mw  # type: ignore[import-not-found]
+from aqt.qt import (  # type: ignore[import-not-found]
     QAction,
+    QApplication,
+    QDialog,
+    QDialogButtonBox,
+    QEvent,
+    QLabel,
     QMenu,
+    QObject,
+    QPlainTextEdit,
     QSize,
+    QTimer,
     QToolBar,
+    QToolButton,
+    QVBoxLayout,
     Qt,
 )
-
-from aqt import mw
-if anki_21_version >= 24:
-    from aqt import gui_hooks
-
-from aqt.forms.browser import Ui_Dialog
-from aqt.browser import Browser
-
-if anki_21_version >= 45:
-    from aqt.utils import ensure_editor_saved, skip_if_selection_is_empty, tooltip
-
-if anki_21_version >=45:
-    from aqt.operations.scheduling import (
-        bury_cards,
-    )
-if anki_21_version >=50:
-    from aqt.operations.scheduling import (
-        unbury_cards,
-    )
-from anki.utils import ids2str
-from anki.hooks import addHook, wrap
-
+from aqt.theme import theme_manager  # type: ignore[import-not-found]
+from aqt.utils import tooltip  # type: ignore[import-not-found]
 
 from . import qtawesome as qta
+from .actions import (
+    DeleteCoordinator,
+    compute_action_state,
+    compute_dropdown_enabled,
+    compute_presence_map,
+    is_qt_deleted,
+    make_qt_app_env,
+    resolve_native_action,
+    trigger_toggle_bury,
+    trigger_toggle_sidebar,
+)
+from .config import (
+    ACTION_SPECS,
+    ConfigClassification,
+    LEGACY_PACKAGE_ID,
+    default_config,
+    inspect_current_state,
+    load_startup_config,
+    parse_and_save_json_config,
+    resolve_toolbar_slots,
+)
+from .platform import detect_environment, resolve_profile
+from .toolbar import (
+    SIZE_PRESET_ICON_PT,
+    OwnedToolbarItems,
+    build_toolbar_qss,
+    compute_render_signature,
+    dispose_toolbar_items,
+    populate_toolbar_slots,
+)
+
+logger = logging.getLogger(__name__)
+
+TOOLBAR_OBJECT_NAME = "KiokuFastbar"
+CONTROLLER_ATTR = "_kioku_fastbar_controller"
+VIEW_TOGGLE_OBJ = "kiokuFastbarToggle"
+VIEW_CONFIG_OBJ = "kiokuFastbarSettings"
+
+_CONTROLLERS: weakref.WeakKeyDictionary[Any, "BrowserToolbarController"] = weakref.WeakKeyDictionary()
+_CURRENT_CONFIG: dict[str, Any] = default_config()
+_ACTIVE_ADDON_ID: str = ""
+_INITIALIZED: bool = False
+_RESIZE_DEBOUNCE_MS = 50
 
 
-def gc(arg, fail=False):
-    conf = mw.addonManager.getConfig(__name__)
-    if conf:
-        return conf.get(arg, fail)
-    return fail
+def _resolve_active_addon_id() -> str:
+    return str(mw.addonManager.addonFromModule(__name__))
 
 
-def maybe_import_other_addon(addon_id):
-    try: 
-        a = __import__(addon_id)
-    except ModuleNotFoundError:
+def _is_night_mode() -> bool:
+    return bool(getattr(theme_manager, "night_mode", False))
+
+
+def _make_qta_icon(icon_name: str, fg: str, fg_dis: str) -> Any:
+    return qta.icon(icon_name, color=fg, color_disabled=fg_dis)
+
+
+def _norm_menu_text(text: str) -> str:
+    return text.replace("&", "").strip().lower()
+
+
+def get_view_menu(browser: Any) -> Any:
+    """Resolve Browser's View menu, fixing upstream's ``a.parent()`` bug."""
+    form = getattr(browser, "form", None)
+    if form is not None:
+        direct = getattr(form, "menuqt_accel_view", None)
+        if direct is not None:
+            return direct
+    menubar = getattr(form, "menubar", None) if form is not None else None
+    if menubar is None:
         return None
-    else:
-        return a
+    for act in menubar.actions():
+        if _norm_menu_text(act.text()) == "view":
+            menu = act.menu()
+            if menu is not None:
+                return menu
+    return menubar.addMenu("&View")
 
 
-def check_other_addons():
-    global BetterSearchAddon
-    global ExtendedTagAddon
-    BetterSearchAddon = maybe_import_other_addon("1052724801")  # BetterSearch
-    ExtendedTagAddon = maybe_import_other_addon("1135507717")  # Extended Tag Add/Edit Dialog
-if anki_21_version >= 24:
-    gui_hooks.profile_did_open.append(check_other_addons)
-else:
-    addHook('profileLoaded', check_other_addons)
+def _open_guarded_json_dialog(parent: Optional[Any] = None) -> None:
+    """PR 1–2 functional Fastbar-managed Guarded JSON Config Dialog.
 
+    Always inspects live disk state directly (never calls ``getConfig()``) and
+    routes every save through ``parse_and_save_json_config`` / ``save_config``.
+    """
+    addon_id = _resolve_active_addon_id()
+    cls: ConfigClassification = inspect_current_state(mw.addonManager, addon_id)
+    opened_revision = cls.revision
+    opened_source = cls.source_revision
 
-if anki_21_version < 20:
-    class Object():
-        pass
-    theme_manager = Object()
-    theme_manager.night_mode = False
-else:
-    from aqt.theme import theme_manager
+    dlg = QDialog(parent or mw)
+    dlg.setWindowTitle("Kioku Fastbar Configuration (Guarded JSON)")
+    dlg.resize(620, 520)
+    layout = QVBoxLayout(dlg)
 
-
-night_mode_on = False
-def refresh_night_mode_state(nm_state):
-    global night_mode_on
-    if gc("switch to dark theme when add-on night mode is enabled"):
-        night_mode_on = nm_state
-addHook("night_mode_state_changed", refresh_night_mode_state)
-
-
-night_mode_stylesheet = """
-QToolBar { 
-    background-color: #272828!important;
-    background: #272828!important;
-    spacing: 0px;
-    color:  #272828!important;
-    border: 0px;
-}
-QToolBar::separator{
-    border: 0px solid #272828!important;
-    background-color: #272828!important;
-    background: #272828!important;
-    margin-left: 0px;
-    margin-right: 0px;
-    width: 1px;
-}
-QToolButton {
-    border: 0px solid #272828;
-    border-radius: 0px;
-    background-color: #272828;
-    background: #272828!important;
-    color:  #d7d7d7;
-    margin-left: 0px;
-    margin-right: 0px;
-}    
-QToolBar::handle {
-    color: #272828;
-    background:#272828;
-    background-color: #272828;
-}
-QMacToolBar {
-    border: 0px solid #272828!important;
-    background-color: #272828!important;
-    background: #272828!important;
-    color: #272828!important;   
-    spacing:0px;             
-}
-"""
-
-
-
-def isBuried__pre_45(self):  # self is browser
-    if mw.col.schedVer() == 1:
-        return not not (self.card and self.card.queue == -2)
-    if mw.col.schedVer() in [2, 3]:
-        return not not (self.card and self.card.queue in [-2, -3])
-
-
-def _onBury__pre_45(self):  # self is browser
-    bur = not isBuried__pre_45(self)
-    c = self.selectedCards()
-    if bur:
-        self.col.sched.buryCards(c)
-    else:
-        self.col.sched.unbury_cards(c)
-    self.model.reset()
-    self.mw.requireReset()
-
-
-def onBury(self):  # self is browser
-    if anki_21_version < 45:
-        self.editor.saveNow(lambda b=self: _onBury__pre_45(b))
-    elif anki_21_version < 58:
-        _onBury_45(self)
-    else:
-        _onBury_58(self)
-
-
-
-if anki_21_version >= 45:
-    # in 2.1.50 beta2 Anki added a new unbury function, see cad0c64
-    # see https://github.com/ankitects/anki/commit/cad0c64105b5b41cbcba405a1dea7327de75a45a
-    # so for versions 45-49 I have to build it myself.
-    if anki_21_version < 50:
-        ## modeled after aqt.operations.scheduling.bury_cards
-        from typing import Sequence
-        from aqt.qt import QWidget
-        from aqt.operations import CollectionOp
-        from anki.cards import CardId
-        from anki.collection import (
-            OpChangesWithCount,
+    is_writable = cls.tier == "writable"
+    banner = QLabel(dlg)
+    banner.setWordWrap(True)
+    if not is_writable:
+        banner.setText(
+            f"Read-only ({cls.tier}: {cls.reason}). "
+            f"{cls.warning or 'Automatic and interactive writes are disabled to protect your metadata.'}"
         )
-        def unbury_cards(
-            *,
-            parent: QWidget,
-            card_ids: Sequence[CardId],
-        ) -> CollectionOp[OpChangesWithCount]:
-            return CollectionOp(parent, lambda col: col.sched.unbury_cards(card_ids))
-
-
-    def all_cards_buried(self, cid_list):  # self is browser
-        for c in cid_list:
-            card = self.mw.col.get_card(c)
-            if mw.col.sched_ver() == 1:
-                if not card.queue == -2:
-                    return
-            else:
-                if not card.queue in [-2, -3]:
-                    return
-        return True
-
-
-    @skip_if_selection_is_empty
-    @ensure_editor_saved
-    def _onBury_45(self):  # self is browser
-        c = self.selected_cards()
-        if not all_cards_buried(self, c):
-            bury_cards(parent=self.mw, card_ids=c,).success(lambda res: tooltip(f"buried {res.count} cards")).run_in_background()
-        else:
-            unbury_cards(parent=self.mw, card_ids=c,).success(lambda res: tooltip("unburied cards")).run_in_background()
-
-
-if anki_21_version >= 58:
-    # this uses thew newly introduced method bury_selected_cards from commit 77bba53 from 2023-01-30
-    def _onBury_58(self):  # self is browser
-        c = self.selected_cards()
-        if not all_cards_buried(self, c):
-            self.bury_selected_cards(True)
-        else:
-            self.bury_selected_cards(False)
-
-
-
-
-
-def sidebar_toggle(self):
-    new_state = False if self.sidebarDockWidget.isVisible() else True
-    self.sidebarDockWidget.setVisible(new_state)
-
-
-def fastbar_toggle(self):
-    self.fbar.toggleViewAction().trigger()
-
-
-def make_and_add_toolbar(self):  # self is browser
-    fbar = QToolBar("Fastbar")
-    fbar.setObjectName("Fastbar")
-    fbar.setIconSize(QSize(15, 15))
-    fbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
-
-    self.form.actionToggle_Sidebar.triggered.connect(lambda _, b=self: sidebar_toggle(b))
-    self.form.actionToggle_Bury.triggered.connect(lambda _, b=self: onBury(b))
-    self.form.actionToggle_Fastbar.triggered.connect(lambda _,b=self: fastbar_toggle(b))
-
-    self.form.actionDelete.setText("Delete Note")
-
-    all_actions = gc("sidebar_actions")
-    if not all_actions:  # if no user config provided use the default
-        all_actions = [
-            ["actionToggle_Fastbar", "ei.remove-sign"],
-            ["actionToggle_Sidebar", "fa.exchange"],
-            ["actionAdd", "fa.plus-square"],
-            ["action_Info", "fa.info-circle"],
-            ["actionToggle_Mark", "fa.star"],
-            ["actionToggle_Suspend", "fa.pause-circle"],
-            ["actionToggle_Bury", "fa.step-backward"],
-            ["actionChange_Deck", "fa.inbox"],
-            ["actionChangeModel", "fa.leanpub"],
-            ["actionAdd_Tags", "fa.tag"],
-            ["actionRemove_Tags", "fa.eraser"],
-            ["actionClear_Unused_Tags", "fa.magic"],
-            ["actionDelete", "fa.trash-o"],
-            ["addon_extended_tag", "fa.tags"],
-            ["addon_bettersearch", "fa.search-plus"],
-            ["action_reschedule_set_due_date", "fa.history"],
-            ["actionReposition", "fa.sign-in"],
-        ]
-    # maybe remove add-on actions and set commands used according to your anki verison
-    for idx, act_list in enumerate(all_actions):
-        if act_list[0] == "action_reschedule_set_due_date":
-            all_actions[idx] = ["actionReschedule" if anki_21_version < 41 else "action_set_due_date", act_list[1]]
-        if act_list[0] == "addon_extended_tag":
-            if hasattr(self, "ExTaDiAction"):
-                all_actions[idx] = [self.ExTaDiAction, act_list[1]]
-        if act_list[0] == "addon_bettersearch":
-            if hasattr(self, "BeSeAction"):
-                all_actions[idx] = [self.BeSeAction, act_list[1]]
-
-    for idx, val in enumerate(all_actions):
-        action_name, icon_name = val
-
-        if isinstance(action_name, str):
-            action = getattr(self.form, action_name, None)
-        else:
-            action = action_name
-
-        if action is None:
-            if hasattr(self, action_name):
-                action = getattr(self, action_name, None)
-        if action is None:
-            continue
-        if gc("enable compact mode"):
-            # TODO: Create custom QToolBar widget to handle word-wrapping
-            # properly
-            action_text = action.text()
-            if " " in action_text:
-                word_wrapped_text = action_text.replace(" ", "\n", 1)
-            else:
-                # hacky way to align single-line labels
-                # "\n" contains an invisible space, since qt strips tailing whitespace
-                word_wrapped_text = action_text + "\n‎"
-            action.setText(word_wrapped_text)
-        icon = qta.icon(icon_name, color="white" if night_mode_on or theme_manager.night_mode else "black")  
-        action.setIcon(icon)
-        fbar.addAction(action)
-        # if idx != len(all_actions)-1:  # python uses zero-based indexing
-        #     tb.addSeparator()
-
-    if night_mode_on:
-        fbar.setStyleSheet(night_mode_stylesheet)
+        banner.setStyleSheet("background-color: #5c2d2d; color: #ffffff; padding: 8px; border-radius: 4px;")
     else:
-        # border: 0px; is needed for correct background color in MacOS
-        fbar.setStyleSheet("QToolBar{spacing:0px; border: 0px;}")
-    self.addToolBar(fbar)  # addToolBar is a method of QMainWindow (that the Browser inherits from)
-    self.fbar = fbar
-    if gc("do not show by default"):
-        self.fbar.setVisible(False)
+        banner.setText(
+            f"Editing Kioku Fastbar v2 JSON configuration ({cls.reason}). "
+            "Saves verify exact meta.json bytes before writing."
+        )
+        banner.setStyleSheet("padding: 4px;")
+    layout.addWidget(banner)
+
+    status_label = QLabel("", dlg)
+    status_label.setWordWrap(True)
+    layout.addWidget(status_label)
+
+    editor = QPlainTextEdit(dlg)
+    editor.setPlainText(json.dumps(cls.config, indent=2))
+    editor.setReadOnly(not is_writable)
+    layout.addWidget(editor, 1)
+
+    buttons = QDialogButtonBox(dlg)
+    restore_btn = buttons.addButton("Restore Defaults", QDialogButtonBox.ButtonRole.ResetRole)
+    save_btn = buttons.addButton(QDialogButtonBox.StandardButton.Save)
+    cancel_btn = buttons.addButton(QDialogButtonBox.StandardButton.Cancel)
+    restore_btn.setEnabled(is_writable)
+    save_btn.setEnabled(is_writable)
+    layout.addWidget(buttons)
+
+    def _on_restore() -> None:
+        if is_writable:
+            editor.setPlainText(json.dumps(default_config(), indent=2))
+            status_label.setText("Defaults loaded into editor (not yet saved).")
+
+    def _on_save() -> None:
+        res = parse_and_save_json_config(
+            mw.addonManager,
+            addon_id,
+            editor.toPlainText(),
+            expected=opened_revision,
+            source=opened_source,
+            resolve_addon_id=_resolve_active_addon_id,
+        )
+        if not res.saved:
+            status_label.setText(f"Save blocked ({res.reason}): {res.message}")
+            status_label.setStyleSheet("color: #c62828; padding: 4px;")
+            if res.conflict:
+                save_btn.setEnabled(False)
+                restore_btn.setEnabled(False)
+            return
+        if res.saved_config is not None:
+            _apply_new_config_to_all_browsers(res.saved_config)
+        dlg.accept()
+
+    restore_btn.clicked.connect(_on_restore)
+    save_btn.clicked.connect(_on_save)
+    cancel_btn.clicked.connect(dlg.reject)
+    dlg.exec()
 
 
-# taken from https://github.com/AnKingMed/Study-Timer/commit/c3d89949c6523fd4f51121e2dc2ff0fffab5f202
-def getMenu(parent, menuName):
-    menubar = parent.form.menubar
-    for a in menubar.actions():
-        if menuName == a.text():
-            return a.parent()
-    else:
-        return menubar.addMenu(menuName)
+def on_addon_config_action() -> bool:
+    """Registered via ``setConfigAction``; ALWAYS returns True to block ConfigEditor fallback."""
+    try:
+        _open_guarded_json_dialog(mw)
+    except Exception as exc:
+        logger.warning("Kioku Fastbar: error opening config dialog: %s", exc)
+    return True
 
 
-def onSetupMenus(self):
-    def createQAction(objname, text):
-        out = QAction(self)
-        out.setObjectName(objname)
-        out.setText(text)
-        return out
+class _BrowserEventFilter(QObject):
+    def __init__(self, controller: "BrowserToolbarController", browser: Any) -> None:
+        super().__init__(browser)
+        self._controller_ref = weakref.ref(controller)
+        self._browser_ref = weakref.ref(browser)
 
-    self.form.actionToggle_Sidebar = createQAction("toggleSidebar", "Toggle Sidebar")
-    self.form.actionToggle_Bury = createQAction("toggleBury", "Toggle Bury")
-    self.form.actionToggle_Fastbar = createQAction("toggleFastbar", "Toggle Fastbar")
+    def eventFilter(self, obj: Any, event: Any) -> bool:
+        ctrl = self._controller_ref()
+        browser = self._browser_ref()
+        if ctrl is None or browser is None or is_qt_deleted(browser) or obj is not browser:
+            return False
+        etype = event.type()
+        if etype == QEvent.Type.Close:
+            # Synchronously cancel pending Delete requests before Anki ignores Close.
+            ctrl.delete_coordinator.begin_closing()
+            return False
+        if etype == QEvent.Type.Hide:
+            ctrl.delete_coordinator.on_browser_hidden()
+            return False
+        if etype == QEvent.Type.WindowDeactivate:
+            ctrl.delete_coordinator.on_window_deactivate(browser)
+            return False
+        if etype == QEvent.Type.Show:
+            ctrl.on_browser_show()
+            return False
+        if etype == QEvent.Type.Resize:
+            ctrl.schedule_resize_reconcile()
+            return False
+        return False
 
-    if anki_21_version < 58:
-        self.form.menu_Cards.addSeparator()
-        self.form.menu_Cards.addAction(self.form.actionToggle_Bury)
-    
-    menu_view = getMenu(self, "&View")
-    if not hasattr(self, "menuView"):
-        self.menuView = menu_view
+
+class BrowserToolbarController:
+    """Per-Browser lifecycle, proxy action sync, dropdown refresh, and Delete coordinator."""
+
+    def __init__(self, browser: Any) -> None:
+        self._browser_ref = weakref.ref(browser)
+        self.toolbar: Optional[QToolBar] = None
+        self._app_env = make_qt_app_env()
+        self.delete_coordinator = DeleteCoordinator(browser, app_env=self._app_env)
+        self._operation_pending = False
+        self._event_filter: Optional[_BrowserEventFilter] = None
+        self._user_visible: Optional[bool] = None
+        self._user_toggled_after_show: bool = False
+        self._first_show_done: bool = False
+        self._rebuilding: bool = False
+        self._syncing_proxy: bool = False
+        self._cleaned_up: bool = False
+        self._last_signature: Optional[tuple[Any, ...]] = None
+        self._active_profile: str = "desktop"
+        self._proxies: dict[str, Any] = {}
+        self._dropdowns: dict[str, tuple[Any, tuple[str, ...]]] = {}
+        self._proxy_enabled: dict[str, bool] = {}
+        self._owned_items: OwnedToolbarItems = OwnedToolbarItems()
+        self._native_connections: list[tuple[Any, Any]] = []
+        self._app_connections: list[tuple[Any, Any]] = []
+        self._selection_connected: bool = False
+        self._resize_timer: Optional[QTimer] = None
+
+    def _browser(self) -> Any:
+        b = self._browser_ref()
+        if b is None or is_qt_deleted(b):
+            return None
+        return b
+
+    def _live_browser(self) -> Any:
+        if self._cleaned_up or self.delete_coordinator.closing:
+            return None
+        browser = self._browser()
+        if browser is None or getattr(browser, "_closeEventHasCleanedUp", False):
+            return None
+        return browser
+
+    def attach(self) -> None:
+        browser = self._browser()
+        if browser is None:
+            return
+
+        if LEGACY_PACKAGE_ID in sys.modules:
+            logger.warning("Kioku Fastbar: legacy package 46611790 is also loaded; using isolated object names.")
+
+        # Coexistence-safe attribute and toolbar setup
+        setattr(browser, CONTROLLER_ATTR, self)
+        self.delete_coordinator.install_close_with_callback_wrapper(browser)
+
+        self._event_filter = _BrowserEventFilter(self, browser)
+        browser.installEventFilter(self._event_filter)
+
+        # Persistent app-level observers for B2 Delete cancellation (disconnected in cleanup).
+        app = QApplication.instance()
+        if app is None:
+            logger.error(
+                "Kioku Fastbar: QApplication.instance() is None; cannot connect applicationStateChanged for Delete cancellation."
+            )
+        else:
+            app_state_sig = getattr(app, "applicationStateChanged", None)
+            if app_state_sig is None or not hasattr(app_state_sig, "connect"):
+                logger.error(
+                    "Kioku Fastbar: live QApplication instance has no bound applicationStateChanged signal; Delete cancellation observer not connected."
+                )
+            else:
+                try:
+                    app_state_sig.connect(self._on_app_state_changed)
+                    self._app_connections.append((app_state_sig, self._on_app_state_changed))
+                    self._app_env.app_state_observed = True
+                except Exception as exc:
+                    logger.error(
+                        "Kioku Fastbar: failed to connect app.applicationStateChanged: %s",
+                        exc,
+                        exc_info=True,
+                    )
+            if hasattr(app, "focusChanged"):
+                try:
+                    app.focusChanged.connect(self._on_focus_changed)
+                    self._app_connections.append((app.focusChanged, self._on_focus_changed))
+                except Exception as exc:
+                    logger.warning("Kioku Fastbar: failed to connect focusChanged: %s", exc)
+            if hasattr(app, "focusWindowChanged"):
+                try:
+                    app.focusWindowChanged.connect(self._on_focus_window_changed)
+                    self._app_connections.append((app.focusWindowChanged, self._on_focus_window_changed))
+                except Exception as exc:
+                    logger.warning("Kioku Fastbar: failed to connect focusWindowChanged: %s", exc)
+            try:
+                app.aboutToQuit.connect(self.delete_coordinator.begin_closing)
+                self._app_connections.append((app.aboutToQuit, self.delete_coordinator.begin_closing))
+            except Exception as exc:
+                logger.warning("Kioku Fastbar: failed to connect aboutToQuit: %s", exc)
+
+        # Connect browser.destroyed cleanup
+        if hasattr(browser, "destroyed"):
+            try:
+                browser.destroyed.connect(self._on_browser_destroyed)
+            except Exception as exc:
+                logger.warning("Kioku Fastbar: failed to connect browser.destroyed: %s", exc)
+
+        # Connect selection model signals if available
+        self._connect_selection_signals(browser)
+
+        # Build locked toolbar (Top placement enforced in PRs 1–3)
+        tb = QToolBar("Kioku Fastbar", browser)
+        tb.setObjectName(TOOLBAR_OBJECT_NAME)
+        tb.setMovable(False)
+        tb.setFloatable(False)
+        tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+        browser.addToolBar(Qt.ToolBarArea.TopToolBarArea, tb)
+        self.toolbar = tb
+
+        # Resize debounce timer
+        timer = QTimer(browser)
+        timer.setSingleShot(True)
+        timer.setInterval(_RESIZE_DEBOUNCE_MS)
+        timer.timeout.connect(self._on_resize_debounced)
+        self._resize_timer = timer
+
+        self.rebuild(force=True)
+        profile_cfg = _CURRENT_CONFIG["profiles"][self._active_profile]
+        self._user_visible = bool(profile_cfg.get("visible_by_default", True))
+        tb.setVisible(self._user_visible)
+
+        # Guarded zero-delay post-restore reconciliation
+        self_ref = weakref.ref(self)
+        QTimer.singleShot(0, lambda: _safe_reconcile(self_ref))
+
+    def _connect_selection_signals(self, browser: Any) -> None:
+        if self._selection_connected:
+            return
+        table = getattr(browser, "table", None)
+        tv = getattr(table, "_view", None) if table is not None else None
+        if tv is None:
+            return
+        sm = tv.selectionModel() if hasattr(tv, "selectionModel") else None
+        if sm is None:
+            return
+        connected_any = False
+        for sig_name in ("selectionChanged", "currentChanged"):
+            sig = getattr(sm, sig_name, None)
+            if sig is not None:
+                try:
+                    slot = self._on_selection_changed
+                    sig.connect(slot)
+                    self._app_connections.append((sig, slot))
+                    connected_any = True
+                except Exception as exc:
+                    logger.warning("Kioku Fastbar: failed to connect %s: %s", sig_name, exc)
+        if connected_any:
+            self._selection_connected = True
+
+    def _on_app_state_changed(self, state: Any) -> None:
+        self.delete_coordinator.on_app_state_changed(state)
+
+    def _on_focus_changed(self, old: Any, new: Any) -> None:
+        browser = self._browser()
+        if browser is not None:
+            self.delete_coordinator.on_focus_changed(old, new, browser)
+
+    def _on_focus_window_changed(self, _window: Any) -> None:
+        browser = self._browser()
+        if browser is not None:
+            app = QApplication.instance()
+            active = app.activeWindow() if app is not None and hasattr(app, "activeWindow") else None
+            self.delete_coordinator.on_active_window_changed(active, browser)
+
+    def _on_selection_changed(self, *_args: Any) -> None:
+        self.delete_coordinator.on_selection_or_row_changed()
+        self.refresh_all_states()
+
+    def _on_browser_destroyed(self, *_args: Any) -> None:
+        self.cleanup()
+
+    def on_browser_show(self) -> None:
+        if self._first_show_done or self._cleaned_up:
+            return
+        self._first_show_done = True
+        self.post_restore_reconcile()
+
+    def schedule_resize_reconcile(self) -> None:
+        if self._cleaned_up or self._resize_timer is None:
+            return
+        if _CURRENT_CONFIG.get("profile_mode") == "auto":
+            self._resize_timer.start(_RESIZE_DEBOUNCE_MS)
+
+    def _on_resize_debounced(self) -> None:
+        if self._cleaned_up or self._rebuilding:
+            return
+        self.rebuild(force=False)
+
+    def _resolve_active_profile(self, browser: Any) -> str:
+        width: Optional[float] = None
+        if browser is not None and not is_qt_deleted(browser):
+            w = browser.width()
+            if w > 0:
+                width = float(w)
+            else:
+                scr = browser.screen() if hasattr(browser, "screen") else None
+                if scr is not None:
+                    width = float(scr.availableGeometry().width())
+        env = detect_environment(available_width=width)
+        return resolve_profile(_CURRENT_CONFIG.get("profile_mode", "auto"), env)
+
+    def _reconcile_top_dock_placement(self, browser: Any) -> bool:
+        """Reconcile PR 1 locked Top dock placement even if restoreState() moved or floated the toolbar."""
+        tb = self.toolbar
+        if tb is None or is_qt_deleted(tb) or browser is None or is_qt_deleted(browser):
+            return False
+        if hasattr(tb, "setMovable"):
+            tb.setMovable(False)
+        if hasattr(tb, "setFloatable"):
+            tb.setFloatable(False)
+        top_area = Qt.ToolBarArea.TopToolBarArea
+        needs_redock = True
+        if hasattr(browser, "toolBarArea"):
+            current_area = browser.toolBarArea(tb)
+            is_floating = bool(tb.isFloating()) if hasattr(tb, "isFloating") else False
+            needs_redock = (current_area != top_area) or is_floating
+        if needs_redock and hasattr(browser, "addToolBar"):
+            browser.addToolBar(top_area, tb)
+            return True
+        return False
+
+    def post_restore_reconcile(self) -> None:
+        browser = self._browser()
+        if browser is None or self.toolbar is None or is_qt_deleted(self.toolbar) or self._cleaned_up:
+            return
+        self._connect_selection_signals(browser)
+        self.rebuild(force=False)
+        redocked = self._reconcile_top_dock_placement(browser)
+        if not self._user_toggled_after_show:
+            profile_cfg = _CURRENT_CONFIG["profiles"][self._active_profile]
+            self._user_visible = bool(profile_cfg.get("visible_by_default", True))
+            self.toolbar.setVisible(self._user_visible)
+        elif redocked and self._user_visible is not None:
+            self.toolbar.setVisible(self._user_visible)
+        self.refresh_all_states()
+
+    def toggle_visibility(self) -> None:
+        if self.toolbar is None or self._cleaned_up:
+            return
+        self._user_toggled_after_show = True
+        self._user_visible = not bool(self.toolbar.isVisible())
+        self.toolbar.setVisible(self._user_visible)
+
+    def _disconnect_native_signals(self) -> None:
+        for sig, slot in self._native_connections:
+            try:
+                sig.disconnect(slot)
+            except Exception:
+                pass
+        self._native_connections.clear()
+
+    def _dispose_toolbar_items(self) -> None:
+        dispose_toolbar_items(self.toolbar, self._owned_items, is_deleted=is_qt_deleted)
+        self._proxies.clear()
+        self._dropdowns.clear()
+        self._proxy_enabled.clear()
+
+    def rebuild(self, *, force: bool = False) -> None:
+        browser = self._browser()
+        if browser is None or self.toolbar is None or is_qt_deleted(self.toolbar) or self._rebuilding or self._cleaned_up:
+            return
+        if bool(getattr(browser, "_closeEventHasCleanedUp", False)):
+            return
+
+        active_profile = self._resolve_active_profile(browser)
+        profile_cfg = _CURRENT_CONFIG["profiles"][active_profile]
+        night_mode = _is_night_mode()
+        presence_map = compute_presence_map(browser, include_pr2=False)
+        sig = compute_render_signature(
+            active_profile=active_profile,
+            profile_config=profile_cfg,
+            night_mode=night_mode,
+            presence_map=presence_map,
+        )
+        if not force and sig == self._last_signature:
+            return
+
+        self._rebuilding = True
+        try:
+            self._disconnect_native_signals()
+            self._dispose_toolbar_items()
+            self._active_profile = active_profile
+            self._last_signature = sig
+
+            tb = self.toolbar
+            tb.clear()
+            density = str(profile_cfg.get("density", "full_labels"))
+            size_preset = str(profile_cfg.get("size_preset", "medium"))
+            selection_dimming = bool(profile_cfg.get("selection_dimming", True))
+            icon_pt = SIZE_PRESET_ICON_PT.get(size_preset, 16)
+            tb.setIconSize(QSize(icon_pt, icon_pt))
+            if density == "compact":
+                tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+            else:
+                tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            tb.setStyleSheet(
+                build_toolbar_qss(
+                    night_mode=night_mode,
+                    density=density,
+                    size_preset=size_preset,
+                    selection_dimming=selection_dimming,
+                )
+            )
+
+            slots = resolve_toolbar_slots(profile_cfg, presence_map, fallback_action_id="toggle_fastbar")
+
+            def _instant_popup(btn: Any) -> None:
+                if hasattr(btn, "setPopupMode"):
+                    btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+
+            def _no_focus(btn: Any) -> None:
+                if hasattr(btn, "setFocusPolicy"):
+                    btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+            new_owned = OwnedToolbarItems()
+            self._owned_items = new_owned
+            self._proxies, self._dropdowns = populate_toolbar_slots(
+                tb,
+                slots,
+                browser=browser,
+                density=density,
+                size_preset=size_preset,
+                night_mode=night_mode,
+                icon_factory=_make_qta_icon,
+                action_factory=lambda parent, text: QAction(text, parent),
+                menu_factory=lambda parent: QMenu(parent),
+                on_trigger_action=self.trigger_action,
+                on_before_menu_show=lambda _gid: self.refresh_all_dropdowns(),
+                instant_popup_setter=_instant_popup,
+                no_focus_setter=_no_focus,
+                owned_items=new_owned,
+            )
+
+            # Wire native_action.changed signals -> authoritative evaluator.
+            for aid in self._proxies:
+                native = resolve_native_action(browser, aid)
+                if native is not None and hasattr(native, "changed"):
+                    slot = lambda action_id=aid: self.sync_action_proxy(action_id)
+                    try:
+                        native.changed.connect(slot)
+                        self._native_connections.append((native.changed, slot))
+                    except Exception as exc:
+                        logger.warning("Kioku Fastbar: failed to connect native.changed for %s: %s", aid, exc)
+
+            self.refresh_all_states()
+        finally:
+            self._rebuilding = False
+
+    def sync_action_proxy(self, action_id: str) -> None:
+        if self._syncing_proxy or self._cleaned_up:
+            return
+        browser = self._browser()
+        proxy = self._proxies.get(action_id)
+        if browser is None or proxy is None or is_qt_deleted(proxy):
+            return
+        self._syncing_proxy = True
+        try:
+            native = resolve_native_action(browser, action_id)
+            state = compute_action_state(action_id, browser, native_action=native)
+            proxy.setEnabled(bool(state.enabled))
+            proxy.setCheckable(bool(state.checkable))
+            if state.checkable:
+                proxy.setChecked(bool(state.checked))
+            if state.tooltip:
+                proxy.setToolTip(state.tooltip)
+            self._proxy_enabled[action_id] = bool(state.enabled)
+            self.refresh_all_dropdowns()
+        finally:
+            self._syncing_proxy = False
+
+    def refresh_all_dropdowns(self) -> None:
+        for _gid, (group_act, member_ids) in self._dropdowns.items():
+            if not is_qt_deleted(group_act):
+                group_act.setEnabled(compute_dropdown_enabled(member_ids, self._proxy_enabled))
+
+    def refresh_all_states(self) -> None:
+        if self._syncing_proxy or self._cleaned_up:
+            return
+        browser = self._live_browser()
+        if browser is None:
+            return
+        self._syncing_proxy = True
+        try:
+            self._proxy_enabled.clear()
+            for aid, proxy in self._proxies.items():
+                if is_qt_deleted(proxy):
+                    continue
+                native = resolve_native_action(browser, aid)
+                state = compute_action_state(aid, browser, native_action=native)
+                proxy.setEnabled(bool(state.enabled))
+                proxy.setCheckable(bool(state.checkable))
+                if state.checkable:
+                    proxy.setChecked(bool(state.checked))
+                if state.tooltip:
+                    proxy.setToolTip(state.tooltip)
+                self._proxy_enabled[aid] = bool(state.enabled)
+            self.refresh_all_dropdowns()
+        finally:
+            self._syncing_proxy = False
+
+    def trigger_action(self, action_id: str) -> None:
+        browser = self._browser()
+        if browser is None or self._cleaned_up:
+            return
+        if action_id == "toggle_fastbar":
+            self.toggle_visibility()
+            return
+        if action_id == "toggle_sidebar":
+            trigger_toggle_sidebar(browser)
+            return
+        if action_id == "toggle_bury":
+            trigger_toggle_bury(browser)
+            self.refresh_all_states()
+            return
+        if action_id == "delete_note":
+            profile_cfg = _CURRENT_CONFIG["profiles"][self._active_profile]
+            confirm = bool(profile_cfg.get("confirm_delete", False))
+            self.delete_coordinator.trigger_delete(
+                browser,
+                confirm_delete=confirm,
+                show_tooltip=lambda msg: tooltip(msg, parent=browser),
+                layout_snapshotter=_snapshot_browser_layout,
+                layout_restorer=_restore_browser_layout,
+                reconciler=lambda _b: self.refresh_all_states(),
+            )
+            return
+        native = resolve_native_action(browser, action_id)
+        if native is not None and bool(native.isEnabled()):
+            native.trigger()
+
+    def cleanup(self) -> None:
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
+        self._app_env.app_state_observed = False
+        self.delete_coordinator.begin_closing()
+        browser = self._browser()
+        self.delete_coordinator.restore_close_with_callback_wrapper(browser)
+        self._disconnect_native_signals()
+        self._dispose_toolbar_items()
+        if self.toolbar is not None and not is_qt_deleted(self.toolbar):
+            try:
+                self.toolbar.clear()
+            except Exception:
+                pass
+        for sig, slot in self._app_connections:
+            try:
+                sig.disconnect(slot)
+            except Exception:
+                pass
+        self._app_connections.clear()
+        if browser is not None and self._event_filter is not None:
+            try:
+                browser.removeEventFilter(self._event_filter)
+            except Exception:
+                pass
+        self._event_filter = None
+        if self._resize_timer is not None:
+            try:
+                self._resize_timer.stop()
+            except Exception:
+                pass
+            self._resize_timer = None
+        if browser is not None:
+            _CONTROLLERS.pop(browser, None)
+
+
+def _snapshot_browser_layout(browser: Any) -> Optional[tuple[bool, bool, list[int]]]:
+    splitter = getattr(getattr(browser, "form", None), "splitter", None)
+    if splitter is None or not hasattr(splitter, "count") or splitter.count() < 2:
+        return None
+    table_pane = splitter.widget(0)
+    editor_pane = splitter.widget(1)
+    if table_pane is None or editor_pane is None:
+        return None
+    sizes = list(splitter.sizes()) if hasattr(splitter, "sizes") else []
+    return (bool(table_pane.isVisible()), bool(editor_pane.isVisible()), sizes)
+
+
+def _restore_browser_layout(browser: Any, snapshot: tuple[bool, bool, list[int]]) -> None:
+    if browser is None or is_qt_deleted(browser):
+        return
+    splitter = getattr(getattr(browser, "form", None), "splitter", None)
+    if splitter is None or not hasattr(splitter, "count") or splitter.count() < 2:
+        return
+    table_vis, editor_vis, sizes = snapshot
+    table_pane = splitter.widget(0)
+    editor_pane = splitter.widget(1)
+    if table_pane is not None:
+        table_pane.setVisible(table_vis)
+    if editor_pane is not None:
+        editor_pane.setVisible(editor_vis)
+    if sizes and hasattr(splitter, "setSizes"):
+        splitter.setSizes(sizes)
+
+
+def _safe_reconcile(ctrl_ref: weakref.ReferenceType[BrowserToolbarController]) -> None:
+    ctrl = ctrl_ref()
+    if ctrl is not None:
+        ctrl.post_restore_reconcile()
+
+
+def _apply_new_config_to_all_browsers(new_config: dict[str, Any]) -> None:
+    global _CURRENT_CONFIG
+    _CURRENT_CONFIG = new_config
+    for ctrl in list(_CONTROLLERS.values()):
+        ctrl.rebuild(force=True)
+
+
+def _on_browser_menus_did_init(browser: Any) -> None:
+    menu_view = get_view_menu(browser)
+    if menu_view is None:
+        return
     menu_view.addSeparator()
-    menu_view.addAction(self.form.actionToggle_Sidebar)
-    menu_view.addAction(self.form.actionToggle_Fastbar)
 
-def replace_module_name_in_config_help():
-    """Replace static add-on module name in config.md with the actual name"""
+    toggle_act = QAction("Toggle Fastbar", browser)
+    toggle_act.setObjectName(VIEW_TOGGLE_OBJ)
+    toggle_act.triggered.connect(lambda _checked=False, b=browser: _toggle_for_browser(b))
+    menu_view.addAction(toggle_act)
 
-    path = os.path.join(mw.addonManager.addonsFolder(mw.addonManager.addonFromModule(__name__)), "config.md")
-    with open(path, encoding="utf-8") as f:
-        contents = f.read()
-        contents = contents.replace("/_addons/46611790", f"/_addons/{mw.addonManager.addonFromModule(__name__)}")
-        return contents
+    config_act = QAction("Fastbar Config...", browser)
+    config_act.setObjectName(VIEW_CONFIG_OBJ)
+    config_act.triggered.connect(lambda _checked=False, b=browser: _open_guarded_json_dialog(b))
+    menu_view.addAction(config_act)
 
-if anki_21_version >= 24:
-    gui_hooks.browser_menus_did_init.append(onSetupMenus)
-    gui_hooks.browser_will_show.append(make_and_add_toolbar)
-else:
-    def old_browser_setup_helper(self):
-        onSetupMenus(self)
-        make_and_add_toolbar(self)
-    addHook("browser.setupMenus", old_browser_setup_helper)
-# Make images available to the config help webview
-mw.addonManager.setWebExports(__name__, r"AnKing/.*")
-if hasattr(mw.addonManager, 'set_config_help_action'):
-    mw.addonManager.set_config_help_action(mw.addonManager.addonFromModule(__name__), replace_module_name_in_config_help)
+
+def _toggle_for_browser(browser: Any) -> None:
+    ctrl = _CONTROLLERS.get(browser)
+    if ctrl is not None:
+        ctrl.toggle_visibility()
+
+
+def _on_browser_will_show(browser: Any) -> None:
+    if browser in _CONTROLLERS:
+        return
+    ctrl = BrowserToolbarController(browser)
+    _CONTROLLERS[browser] = ctrl
+    ctrl.attach()
+
+
+def _on_browser_did_change_row(browser: Any) -> None:
+    ctrl = _CONTROLLERS.get(browser)
+    if ctrl is not None:
+        ctrl.delete_coordinator.on_selection_or_row_changed()
+        ctrl.refresh_all_states()
+
+
+def _on_undo_state_did_change(*_args: Any) -> None:
+    for ctrl in list(_CONTROLLERS.values()):
+        ctrl.sync_action_proxy("undo")
+
+
+def _on_operation_did_execute(*_args: Any) -> None:
+    for ctrl in list(_CONTROLLERS.values()):
+        if ctrl._operation_pending or ctrl._live_browser() is None:
+            continue
+        ctrl._operation_pending = True
+        ctrl_ref = weakref.ref(ctrl)
+        QTimer.singleShot(0, lambda r=ctrl_ref: _deferred_op_refresh(r))
+
+
+def _deferred_op_refresh(ctrl_ref: weakref.ReferenceType[BrowserToolbarController]) -> None:
+    ctrl = ctrl_ref()
+    if ctrl is None:
+        return
+    ctrl._operation_pending = False
+    if ctrl._live_browser() is not None:
+        ctrl.refresh_all_states()
+
+
+def _on_theme_did_change() -> None:
+    qta.reset_cache()
+    for ctrl in list(_CONTROLLERS.values()):
+        ctrl.rebuild(force=True)
+
+
+def _on_profile_will_close() -> None:
+    for ctrl in list(_CONTROLLERS.values()):
+        ctrl.delete_coordinator.begin_closing()
+
+
+def init_addon() -> None:
+    """Register hooks and config callback once when Anki loads Kioku Fastbar."""
+    global _INITIALIZED, _ACTIVE_ADDON_ID, _CURRENT_CONFIG
+    if _INITIALIZED:
+        return
+    _INITIALIZED = True
+
+    _ACTIVE_ADDON_ID = _resolve_active_addon_id()
+    startup = load_startup_config(
+        mw.addonManager,
+        _ACTIVE_ADDON_ID,
+        resolve_addon_id=_resolve_active_addon_id,
+    )
+    _CURRENT_CONFIG = startup.config
+
+    # Always consume Tools > Add-ons > Config callback by returning True.
+    mw.addonManager.setConfigAction(__name__, on_addon_config_action)
+
+    gui_hooks.browser_menus_did_init.append(_on_browser_menus_did_init)
+    gui_hooks.browser_will_show.append(_on_browser_will_show)
+    if hasattr(gui_hooks, "browser_did_change_row"):
+        gui_hooks.browser_did_change_row.append(_on_browser_did_change_row)
+    if hasattr(gui_hooks, "undo_state_did_change"):
+        gui_hooks.undo_state_did_change.append(_on_undo_state_did_change)
+    if hasattr(gui_hooks, "operation_did_execute"):
+        gui_hooks.operation_did_execute.append(_on_operation_did_execute)
+    if hasattr(gui_hooks, "theme_did_change"):
+        gui_hooks.theme_did_change.append(_on_theme_did_change)
+    if hasattr(gui_hooks, "profile_will_close"):
+        gui_hooks.profile_will_close.append(_on_profile_will_close)
