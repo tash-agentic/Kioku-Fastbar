@@ -98,10 +98,13 @@ from .toolbar import (
     compute_render_signature,
     dispose_toolbar_items,
     effective_icon_size_pt,
+    effective_max_height,
+    effective_toolbar_height_pt,
     populate_toolbar_slots,
     query_safe_area_margins,
     should_enable_scroll,
     theme_colors,
+    usable_viewport_width,
 )
 
 logger = logging.getLogger(__name__)
@@ -233,15 +236,15 @@ def _teardown_global_tracking() -> None:
     for sig, slot in _GLOBAL_CONNECTIONS:
         try:
             sig.disconnect(slot)
-        except Exception:
-            pass
+        except (TypeError, RuntimeError) as exc:
+            logger.debug("Kioku Fastbar: global signal disconnect skipped: %s", exc)
     _GLOBAL_CONNECTIONS.clear()
     app = QApplication.instance()
     if app is not None and _APP_FILTER is not None:
         try:
             app.removeEventFilter(_APP_FILTER)
-        except Exception:
-            pass
+        except (TypeError, RuntimeError) as exc:
+            logger.debug("Kioku Fastbar: app.removeEventFilter skipped: %s", exc)
     _APP_FILTER = None
     if _KB_CONTROLLER is not None:
         _KB_CONTROLLER.cleanup()
@@ -375,6 +378,7 @@ class BrowserToolbarController:
         self._scroll_area: Optional[Any] = None
         self._inner_toolbar: Optional[Any] = None
         self._content_width_hint: int = 0
+        self._base_max_height: int = 48
         self._browser_id: int = id(browser)
 
     def _browser(self) -> Any:
@@ -597,6 +601,7 @@ class BrowserToolbarController:
         left, _top, right, bottom = query_safe_area_margins(browser)
         pad_bottom = bottom if placement == "bottom" else 0
         self.toolbar.setContentsMargins(left, 0, right, pad_bottom)
+        self.toolbar.setMaximumHeight(effective_max_height(self._base_max_height, pad_bottom))
 
     def _apply_dock_area(self, browser: Any, placement: str) -> None:
         if self.toolbar is None or browser is None or is_qt_deleted(browser):
@@ -621,13 +626,13 @@ class BrowserToolbarController:
                 logger.debug("Kioku Fastbar: QScroller.ungrabGesture skipped: %s", exc)
             try:
                 sa.deleteLater()
-            except Exception:
-                pass
+            except (TypeError, RuntimeError) as exc:
+                logger.debug("Kioku Fastbar: scroll area deleteLater skipped: %s", exc)
         if inner is not None and not is_qt_deleted(inner):
             try:
                 inner.deleteLater()
-            except Exception:
-                pass
+            except (TypeError, RuntimeError) as exc:
+                logger.debug("Kioku Fastbar: inner toolbar deleteLater skipped: %s", exc)
 
     def _populate_target_toolbar(
         self,
@@ -712,15 +717,19 @@ class BrowserToolbarController:
     def _apply_conditional_scroll(self, browser: Any) -> None:
         if self.toolbar is None or browser is None or is_qt_deleted(browser) or self._rebuilding:
             return
-        viewport_w = browser.width() if hasattr(browser, "width") else 0
-        if viewport_w <= 0:
+        raw_w = browser.width() if hasattr(browser, "width") else 0
+        if raw_w <= 0:
             return
-        need_scroll = should_enable_scroll(self._content_width_hint, viewport_w)
+        left, _top, right, _bottom = query_safe_area_margins(browser)
+        usable_w = usable_viewport_width(raw_w, left, right)
+        if usable_w <= 0:
+            return
+        need_scroll = should_enable_scroll(self._content_width_hint, usable_w)
         if need_scroll != self._scroll_mode:
             self.rebuild(force=True)
             return
         if self._scroll_mode and self._scroll_area is not None and not is_qt_deleted(self._scroll_area):
-            self._scroll_area.setFixedWidth(viewport_w)
+            self._scroll_area.setFixedWidth(usable_w)
 
     def _on_browser_destroyed(self, *_args: Any) -> None:
         if _FG_TRACKER is not None:
@@ -787,9 +796,9 @@ class BrowserToolbarController:
         # Re-attempt safe-area hookup now that browser.windowHandle() exists after show().
         self._connect_safe_area_signals(browser)
         self.rebuild(force=False)
-        redocked = self._reconcile_top_dock_placement(browser)
+        profile_cfg = _CURRENT_CONFIG["profiles"][self._active_profile]
+        self._apply_dock_area(browser, str(profile_cfg.get("placement", "top")))
         if not self._user_toggled_after_show:
-            profile_cfg = _CURRENT_CONFIG["profiles"][self._active_profile]
             self._user_visible = bool(profile_cfg.get("visible_by_default", True))
             self._apply_effective_visibility()
         elif redocked and self._user_visible is not None:
@@ -859,23 +868,54 @@ class BrowserToolbarController:
             tb.clear()
             density = str(profile_cfg.get("density", "full_labels"))
             size_preset = str(profile_cfg.get("size_preset", "medium"))
+            placement = str(profile_cfg.get("placement", "top"))
+            left, _top, right, bottom = query_safe_area_margins(browser)
+            pad_bottom = bottom if placement == "bottom" else 0
+            max_h = effective_toolbar_height_pt(density, size_preset)
+            self._base_max_height = max_h
+            tb.setContentsMargins(0, 0, 0, 0)
+            tb.setMaximumHeight(effective_max_height(max_h, pad_bottom))
+
+            # Populate non-scrolling toolbar first (zero margins) to measure margin-free content width.
             self._populate_target_toolbar(tb, browser, profile_cfg, night_mode, presence_map, flag_labels_map)
             self._content_width_hint = int(tb.sizeHint().width()) if hasattr(tb, "sizeHint") else 0
-            viewport_w = int(browser.width()) if hasattr(browser, "width") else 0
-            if viewport_w > 0 and should_enable_scroll(self._content_width_hint, viewport_w):
+            raw_w = int(browser.width()) if hasattr(browser, "width") else 0
+            usable_w = usable_viewport_width(raw_w, left, right)
+
+            # Activate real horizontal QScrollArea + QScroller strictly when content overflows usable width.
+            if usable_w > 0 and should_enable_scroll(self._content_width_hint, usable_w):
                 self._disconnect_native_signals()
                 self._dispose_toolbar_items()
                 tb.clear()
                 from aqt.qt import QFrame, QScrollArea, QScroller, QScrollerProperties  # type: ignore[import-not-found]
                 sa = QScrollArea(tb)
-                self._scroll_area = sa
-                self._scroll_mode = True
+                sa.setFrameShape(QFrame.Shape.NoFrame)
+                sa.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+                sa.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+                sa.setWidgetResizable(False)
+
+                inner = QToolBar(sa)
+                inner.setObjectName(TOOLBAR_OBJECT_NAME)
+                inner.setMovable(False)
+                inner.setFloatable(False)
+                inner.setContentsMargins(0, 0, 0, 0)
+                inner.setMaximumHeight(max_h)
+                self._populate_target_toolbar(inner, browser, profile_cfg, night_mode, presence_map, flag_labels_map)
+                inner.adjustSize()
+
+                sa.setWidget(inner)
+                sa.setFixedWidth(usable_w)
+                sa.setFixedHeight(min(inner.sizeHint().height(), max_h) if hasattr(inner, "sizeHint") else max_h)
+                QScroller.grabGesture(sa.viewport(), QScroller.ScrollerGestureType.LeftMouseButtonGesture)
+                props = QScroller.scroller(sa.viewport()).scrollerProperties()
+                props.setScrollMetric(
+                    QScrollerProperties.ScrollMetric.VerticalOvershootPolicy,
+                    QScrollerProperties.OvershootPolicy.OvershootAlwaysOff,
                 )
                 props.setScrollMetric(QScrollerProperties.ScrollMetric.DragStartDistance, 0.004)
                 QScroller.scroller(sa.viewport()).setScrollerProperties(props)
 
 
-            placement = str(profile_cfg.get("placement", "top"))
             kb_auto = bool(profile_cfg.get("keyboard_auto_hide", False))
             self._apply_dock_area(browser, placement)
             if _KB_CONTROLLER is not None:
@@ -1037,8 +1077,8 @@ class BrowserToolbarController:
         for sig, slot in self._safe_area_connections:
             try:
                 sig.disconnect(slot)
-            except Exception:
-                pass
+            except (TypeError, RuntimeError) as exc:
+                logger.debug("Kioku Fastbar: safe-area signal disconnect skipped: %s", exc)
         self._safe_area_connections.clear()
         self._connected_safe_handles.clear()
         self._connected_screens.clear()

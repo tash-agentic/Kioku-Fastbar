@@ -54,10 +54,24 @@ class TestSafeAreaAndScroll(unittest.TestCase):
         self.assertEqual(query_safe_area_margins(b, kioku_safe_area=lambda _br: (4, 0, 4, 20)), (4, 0, 4, 20))
 
     def test_conditional_scroll_decision(self) -> None:
+        from src.toolbar import effective_max_height, usable_viewport_width
+
         self.assertFalse(should_enable_scroll(322, 375))
         self.assertFalse(should_enable_scroll(375, 375))
         self.assertTrue(should_enable_scroll(376, 375))
         self.assertTrue(should_enable_scroll(450, 390))  # large Dynamic Type font scale overflow
+
+        # Bottom safe-area inset expands QToolBar maxHeight so buttons are never clipped.
+        self.assertEqual(effective_max_height(48, 0), 48)
+        self.assertEqual(effective_max_height(48, 34), 82)
+        self.assertEqual(effective_max_height(42, -5), 42)
+
+        # Horizontal safe-area insets shrink usable width consistently (no scroll ping-pong).
+        self.assertEqual(usable_viewport_width(430, 44, 44), 342)
+        self.assertEqual(usable_viewport_width(375, 0, 0), 375)
+        self.assertEqual(usable_viewport_width(50, 44, 44), 0)
+        self.assertTrue(should_enable_scroll(360, usable_viewport_width(430, 44, 44)))
+        self.assertFalse(should_enable_scroll(342, usable_viewport_width(430, 44, 44)))
 
 
 class TestForegroundTrackerAndKeyboardB3(unittest.TestCase):

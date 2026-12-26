@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import logging
 from typing import Any, Callable, Optional
 
 from .config import (
@@ -23,6 +24,8 @@ from .config import (
     GroupDropdownSlot,
     ToolbarSlot,
 )
+
+logger = logging.getLogger(__name__)
 
 SIZE_PRESET_ICON_PT: dict[str, int] = {
     "small": 14,
@@ -382,6 +385,16 @@ def should_enable_scroll(content_width: float, viewport_width: float) -> bool:
     return float(content_width) > float(viewport_width)
 
 
+def effective_max_height(base_max_height: int, pad_bottom: int) -> int:
+    """Include bottom safe-area inset in QToolBar maximumHeight so buttons are never crushed."""
+    return int(base_max_height) + max(0, int(pad_bottom))
+
+
+def usable_viewport_width(browser_width: float, left_margin: int, right_margin: int) -> int:
+    """Subtract horizontal safe-area insets from browser width for margin-free overflow checks."""
+    return max(0, int(browser_width) - max(0, int(left_margin)) - max(0, int(right_margin)))
+
+
 def _margins_to_tuple(margins: Any) -> tuple[int, int, int, int]:
     if isinstance(margins, tuple) and len(margins) == 4:
         return (int(margins[0]), int(margins[1]), int(margins[2]), int(margins[3]))
@@ -408,7 +421,7 @@ def query_safe_area_margins(
             import kioku.windows as kw  # type: ignore[import-not-found]
 
             provider = getattr(kw, "safe_area", None)
-        except Exception:
+        except ImportError:
             provider = None
 
     if callable(provider):
@@ -416,16 +429,16 @@ def query_safe_area_margins(
             m = provider(browser)
             if m is not None:
                 return _margins_to_tuple(m)
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            logger.debug("Kioku Fastbar: kioku.windows.safe_area failed, falling back to Qt: %s", exc)
 
     handle = browser.windowHandle() if callable(getattr(browser, "windowHandle", None)) else None
     safe_fn = getattr(handle, "safeAreaMargins", None) if handle is not None else None
     if callable(safe_fn):
         try:
             return _margins_to_tuple(safe_fn())
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            logger.debug("Kioku Fastbar: windowHandle().safeAreaMargins() failed: %s", exc)
     return (0, 0, 0, 0)
 
 
@@ -436,13 +449,13 @@ def _is_obj_deleted(obj: Any) -> bool:
         import sip  # type: ignore[import-not-found]
 
         return bool(sip.isdeleted(obj))
-    except Exception:
+    except (ImportError, TypeError):
         pass
     try:
         from PyQt6 import sip as qt_sip  # type: ignore[import-not-found]
 
         return bool(qt_sip.isdeleted(obj))
-    except Exception:
+    except (ImportError, TypeError):
         pass
     return bool(getattr(obj, "_sip_deleted", False))
 
@@ -517,7 +530,8 @@ class ForegroundWindowTracker:
             return False
         try:
             return bool(vis_fn())
-        except Exception:
+        except (AttributeError, RuntimeError) as exc:
+            logger.debug("Kioku Fastbar: isVisible() failed on tracked window: %s", exc)
             return False
 
     def _bump_gen(self, wid: int) -> int:
