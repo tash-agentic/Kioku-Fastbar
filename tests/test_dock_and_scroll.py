@@ -298,5 +298,863 @@ class TestForegroundTrackerAndKeyboardB3(unittest.TestCase):
                 py_compile.compile(str(py_file), doraise=True)
 
 
+class _Sig:
+    def __init__(self) -> None:
+        self.slots: list[Callable[..., None]] = []
+        self.disconnect_calls: int = 0
+
+    def connect(self, fn: Callable[..., None]) -> None:
+        self.slots.append(fn)
+
+    def disconnect(self, fn: Callable[..., None]) -> None:
+        self.disconnect_calls += 1
+        if fn in self.slots:
+            self.slots.remove(fn)
+
+    def emit(self, *args: Any) -> None:
+        for fn in list(self.slots):
+            fn(*args)
+
+
+class _UnboundPyQtSignalDescriptor:
+    """Faithful PyQt6 unbound class signal descriptor (no .connect on class)."""
+
+    def __init__(self, attr: str) -> None:
+        self._attr = attr
+
+    def __get__(self, obj: Any, objtype: Any = None) -> Any:
+        if obj is None:
+            return self
+        return obj.__dict__[self._attr]
+
+
+def _make_pr4_fastbar_env(
+    *,
+    content_width_box: dict[str, int],
+    im_present: bool = True,
+    initial_im_visible: bool = False,
+):
+    import contextlib
+    import importlib
+    import sys
+    import types
+    from unittest import mock
+
+    ACTIVE = 4
+    INACTIVE = 2
+    TOP_AREA = 1
+    BOTTOM_AREA = 2
+    WA_IME = 14
+
+    state_box: dict[str, Any] = {
+        "app_state": ACTIVE,
+        "active_window": None,
+        "active_modal": None,
+        "focus_widget": None,
+        "top_levels": [],
+    }
+    created_scroll_areas: list[Any] = []
+    created_toolbars: list[Any] = []
+    single_shot_callbacks: list[Callable[[], None]] = []
+
+    class _FakeQObject:
+        def __init__(self, parent: Any = None) -> None:
+            self._parent = parent
+            self.delete_later_calls = 0
+
+        def parent(self) -> Any:
+            return self._parent
+
+        def setParent(self, p: Any) -> None:
+            self._parent = p
+
+        def deleteLater(self) -> None:
+            self.delete_later_calls += 1
+
+        def isWidgetType(self) -> bool:
+            return False
+
+        def isWindow(self) -> bool:
+            return False
+
+    class _FakeMargins:
+        def __init__(self, l: int = 0, t: int = 0, r: int = 0, b: int = 0) -> None:
+            self._t = (l, t, r, b)
+
+        def left(self) -> int:
+            return self._t[0]
+
+        def top(self) -> int:
+            return self._t[1]
+
+        def right(self) -> int:
+            return self._t[2]
+
+        def bottom(self) -> int:
+            return self._t[3]
+
+    class _FakeSize:
+        def __init__(self, w: int, h: int) -> None:
+            self._w = int(w)
+            self._h = int(h)
+
+        def width(self) -> int:
+            return self._w
+
+        def height(self) -> int:
+            return self._h
+
+    class _FakeQAction(_FakeQObject):
+        def __init__(self, text: str = "", parent: Any = None) -> None:
+            super().__init__(parent)
+            self._text = text
+            self._enabled = True
+            self._checkable = False
+            self._checked = False
+            self._tooltip = ""
+            self._menu: Any = None
+            self.triggered = _Sig()
+            self.changed = _Sig()
+
+        def setObjectName(self, _n: str) -> None:
+            pass
+
+        def setToolTip(self, t: str) -> None:
+            self._tooltip = t
+
+        def setIcon(self, _i: Any) -> None:
+            pass
+
+        def setText(self, t: str) -> None:
+            self._text = t
+
+        def text(self) -> str:
+            return self._text
+
+        def setEnabled(self, v: bool) -> None:
+            self._enabled = bool(v)
+
+        def isEnabled(self) -> bool:
+            return self._enabled
+
+        def setCheckable(self, v: bool) -> None:
+            self._checkable = bool(v)
+
+        def setChecked(self, v: bool) -> None:
+            self._checked = bool(v)
+
+        def setMenu(self, m: Any) -> None:
+            self._menu = m
+
+        def menu(self) -> Any:
+            return self._menu
+
+        def trigger(self) -> None:
+            self.triggered.emit()
+
+    class _FakeQMenu(_FakeQObject):
+        def __init__(self, parent: Any = None) -> None:
+            super().__init__(parent)
+            self.aboutToShow = _Sig()
+            self.actions_list: list[Any] = []
+
+        def setObjectName(self, _n: str) -> None:
+            pass
+
+        def addAction(self, a: Any) -> None:
+            self.actions_list.append(a)
+
+        def close(self) -> None:
+            pass
+
+        def clear(self) -> None:
+            self.actions_list.clear()
+
+    class _FakeToolButton:
+        def __init__(self, w: int = 0) -> None:
+            self._w = w
+            self.popup_mode: Any = None
+            self.focus_policy: Any = None
+
+        def setPopupMode(self, m: Any) -> None:
+            self.popup_mode = m
+
+        def setFocusPolicy(self, p: Any) -> None:
+            self.focus_policy = p
+
+        def sizeHint(self) -> _FakeSize:
+            return _FakeSize(self._w, 40)
+
+    class _FakeQToolBar(_FakeQObject):
+        def __init__(self, title: str = "", parent: Any = None) -> None:
+            super().__init__(parent)
+            self.title = title
+            self.obj_name = ""
+            self.movable = True
+            self.floatable = True
+            self._floating = False
+            self._visible = True
+            self.contents_margins = (0, 0, 0, 0)
+            self.max_height_calls: list[int] = []
+            self.direct_action_adds: list[Any] = []
+            self.added_widgets: list[Any] = []
+            self._actions: list[Any] = []
+            self._buttons: dict[int, _FakeToolButton] = {}
+            self.style_sheets: list[str] = []
+            created_toolbars.append(self)
+
+        def setObjectName(self, n: str) -> None:
+            self.obj_name = n
+
+        def setMovable(self, v: bool) -> None:
+            self.movable = bool(v)
+
+        def setFloatable(self, v: bool) -> None:
+            self.floatable = bool(v)
+
+        def isFloating(self) -> bool:
+            return self._floating
+
+        def setToolButtonStyle(self, _s: Any) -> None:
+            pass
+
+        def setIconSize(self, _s: Any) -> None:
+            pass
+
+        def setStyleSheet(self, qss: str) -> None:
+            self.style_sheets.append(qss)
+
+        def setVisible(self, v: bool) -> None:
+            self._visible = bool(v)
+
+        def isVisible(self) -> bool:
+            return self._visible
+
+        def setContentsMargins(self, l: int, t: int, r: int, b: int) -> None:
+            self.contents_margins = (int(l), int(t), int(r), int(b))
+
+        def contentsMargins(self) -> _FakeMargins:
+            return _FakeMargins(*self.contents_margins)
+
+        def setMaximumHeight(self, h: int) -> None:
+            self.max_height_calls.append(int(h))
+
+        def ensurePolished(self) -> None:
+            pass
+
+        def adjustSize(self) -> None:
+            pass
+
+        def actions(self) -> list[Any]:
+            return list(self._actions)
+
+        def addAction(self, a: Any) -> None:
+            self._actions.append(a)
+            self.direct_action_adds.append(a)
+            self._buttons[id(a)] = _FakeToolButton(0)
+
+        def removeAction(self, a: Any) -> None:
+            if a in self._actions:
+                self._actions.remove(a)
+
+        def addWidget(self, w: Any) -> None:
+            self.added_widgets.append(w)
+
+        def clear(self) -> None:
+            self._actions.clear()
+
+        def widgetForAction(self, a: Any) -> Any:
+            return self._buttons.get(id(a))
+
+        def sizeHint(self) -> _FakeSize:
+            return _FakeSize(int(content_width_box["w"]) + self.contents_margins[0] + self.contents_margins[2], 42)
+
+    class _FakeQScrollArea(_FakeQObject):
+        def __init__(self, parent: Any = None) -> None:
+            super().__init__(parent)
+            self.frame_shape: Any = None
+            self.h_policy: Any = None
+            self.v_policy: Any = None
+            self.widget_resizable: Any = None
+            self.minimum_width: Optional[int] = None
+            self.size_policy: Optional[tuple[Any, Any]] = None
+            self.fixed_width_calls: list[int] = []
+            self.fixed_height_calls: list[int] = []
+            self.widget_attached: Any = None
+            self._viewport = _FakeQObject(self)
+            created_scroll_areas.append(self)
+
+        def setFrameShape(self, s: Any) -> None:
+            self.frame_shape = s
+
+        def setHorizontalScrollBarPolicy(self, p: Any) -> None:
+            self.h_policy = p
+
+        def setVerticalScrollBarPolicy(self, p: Any) -> None:
+            self.v_policy = p
+
+        def setWidgetResizable(self, v: bool) -> None:
+            self.widget_resizable = bool(v)
+
+        def setMinimumWidth(self, w: int) -> None:
+            self.minimum_width = int(w)
+
+        def setSizePolicy(self, h: Any, v: Any) -> None:
+            self.size_policy = (h, v)
+
+        def setFixedWidth(self, w: int) -> None:
+            self.fixed_width_calls.append(int(w))
+
+        def setFixedHeight(self, h: int) -> None:
+            self.fixed_height_calls.append(int(h))
+
+        def setWidget(self, w: Any) -> None:
+            self.widget_attached = w
+
+        def viewport(self) -> Any:
+            return self._viewport
+
+    class _FakeQScroller:
+        grabbed: list[Any] = []
+        ungrabbed: list[Any] = []
+
+        @classmethod
+        def grabGesture(cls, vp: Any, _kind: Any) -> None:
+            cls.grabbed.append(vp)
+
+        @classmethod
+        def ungrabGesture(cls, vp: Any) -> None:
+            cls.ungrabbed.append(vp)
+
+        @classmethod
+        def scroller(cls, _vp: Any) -> Any:
+            props = types.SimpleNamespace(
+                metrics={},
+                setScrollMetric=lambda k, v: None,
+            )
+            return types.SimpleNamespace(
+                scrollerProperties=lambda: props,
+                setScrollerProperties=lambda _p: None,
+            )
+
+    class _FakeIM:
+        def __init__(self, visible: bool) -> None:
+            self._visible = visible
+            self.visibleChanged = _Sig()
+            self.keyboardRectangleChanged = _Sig()
+
+        def isVisible(self) -> bool:
+            return self._visible
+
+        def set_visible(self, v: bool) -> None:
+            self._visible = bool(v)
+            self.visibleChanged.emit()
+
+    im_obj = _FakeIM(initial_im_visible) if im_present else None
+
+    class _FakeQGuiApplication:
+        applicationStateChanged = _UnboundPyQtSignalDescriptor("_app_state_changed")
+
+        @staticmethod
+        def applicationState() -> int:
+            return state_box["app_state"]
+
+        @staticmethod
+        def inputMethod() -> Any:
+            return im_obj
+
+    class _FakeQApplication(_FakeQGuiApplication):
+        _inst: Any = None
+
+        def __init__(self) -> None:
+            self.__dict__["_app_state_changed"] = _Sig()
+            self.focusChanged = _Sig()
+            self.focusWindowChanged = _Sig()
+            self.aboutToQuit = _Sig()
+            self.installed_filters: list[Any] = []
+
+        @classmethod
+        def instance(cls) -> Any:
+            return cls._inst
+
+        def topLevelWidgets(self) -> list[Any]:
+            return list(state_box["top_levels"])
+
+        def installEventFilter(self, f: Any) -> None:
+            self.installed_filters.append(f)
+
+        def removeEventFilter(self, f: Any) -> None:
+            if f in self.installed_filters:
+                self.installed_filters.remove(f)
+
+        @staticmethod
+        def activeWindow() -> Any:
+            return state_box["active_window"]
+
+        @staticmethod
+        def activeModalWidget() -> Any:
+            return state_box["active_modal"]
+
+        @staticmethod
+        def focusWidget() -> Any:
+            return state_box["focus_widget"]
+
+    app_inst = _FakeQApplication()
+    _FakeQApplication._inst = app_inst
+
+    class _FakeQTimer(_FakeQObject):
+        def __init__(self, parent: Any = None) -> None:
+            super().__init__(parent)
+            self.timeout = _Sig()
+
+        def setSingleShot(self, _v: bool) -> None:
+            pass
+
+        def setInterval(self, _ms: int) -> None:
+            pass
+
+        def start(self, _ms: int = 0) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        @staticmethod
+        def singleShot(_ms: int, cb: Callable[[], None]) -> None:
+            single_shot_callbacks.append(cb)
+
+    @contextlib.contextmanager
+    def _ctx():
+        aqt_mod = types.ModuleType("aqt")
+        aqt_mod.mw = types.SimpleNamespace(  # type: ignore[attr-defined]
+            addonManager=types.SimpleNamespace(addonFromModule=lambda _m: "kioku_fastbar"),
+            flags=types.SimpleNamespace(all=lambda: []),
+        )
+        aqt_mod.gui_hooks = types.SimpleNamespace(  # type: ignore[attr-defined]
+            browser_menus_did_init=[],
+            browser_will_show=[],
+            browser_did_change_row=[],
+            undo_state_did_change=[],
+            operation_did_execute=[],
+            theme_did_change=[],
+            flag_label_did_change=[],
+            profile_will_close=[],
+        )
+
+        aqt_qt_mod = types.ModuleType("aqt.qt")
+        aqt_qt_mod.QAction = _FakeQAction  # type: ignore[attr-defined]
+        aqt_qt_mod.QApplication = _FakeQApplication  # type: ignore[attr-defined]
+        aqt_qt_mod.QGuiApplication = _FakeQGuiApplication  # type: ignore[attr-defined]
+        aqt_qt_mod.QDialog = _FakeQObject  # type: ignore[attr-defined]
+        aqt_qt_mod.QDialogButtonBox = types.SimpleNamespace(  # type: ignore[attr-defined]
+            ButtonRole=types.SimpleNamespace(ResetRole=1),
+            StandardButton=types.SimpleNamespace(Save=2, Cancel=3),
+        )
+        aqt_qt_mod.QEvent = types.SimpleNamespace(  # type: ignore[attr-defined]
+            Type=types.SimpleNamespace(
+                Close=1,
+                Hide=2,
+                WindowDeactivate=3,
+                Show=4,
+                Resize=5,
+                WindowActivate=6,
+                FontChange=97,
+                ApplicationFontChange=36,
+            )
+        )
+        aqt_qt_mod.QFrame = types.SimpleNamespace(Shape=types.SimpleNamespace(NoFrame=0))  # type: ignore[attr-defined]
+        aqt_qt_mod.QLabel = _FakeQObject  # type: ignore[attr-defined]
+        aqt_qt_mod.QMenu = _FakeQMenu  # type: ignore[attr-defined]
+        aqt_qt_mod.QObject = _FakeQObject  # type: ignore[attr-defined]
+        aqt_qt_mod.QPlainTextEdit = _FakeQObject  # type: ignore[attr-defined]
+        aqt_qt_mod.QScrollArea = _FakeQScrollArea  # type: ignore[attr-defined]
+        aqt_qt_mod.QScroller = _FakeQScroller  # type: ignore[attr-defined]
+        aqt_qt_mod.QScrollerProperties = types.SimpleNamespace(  # type: ignore[attr-defined]
+            ScrollMetric=types.SimpleNamespace(VerticalOvershootPolicy=1, DragStartDistance=2),
+            OvershootPolicy=types.SimpleNamespace(OvershootAlwaysOff=0),
+        )
+        aqt_qt_mod.QScroller.ScrollerGestureType = types.SimpleNamespace(LeftMouseButtonGesture=1)  # type: ignore[attr-defined]
+        aqt_qt_mod.QSize = _FakeSize  # type: ignore[attr-defined]
+        aqt_qt_mod.QSizePolicy = types.SimpleNamespace(  # type: ignore[attr-defined]
+            Policy=types.SimpleNamespace(Ignored=0, Fixed=1, Expanding=7)
+        )
+        aqt_qt_mod.QTimer = _FakeQTimer  # type: ignore[attr-defined]
+        aqt_qt_mod.QToolBar = _FakeQToolBar  # type: ignore[attr-defined]
+        aqt_qt_mod.QToolButton = types.SimpleNamespace(  # type: ignore[attr-defined]
+            ToolButtonPopupMode=types.SimpleNamespace(InstantPopup=2)
+        )
+        aqt_qt_mod.QVBoxLayout = _FakeQObject  # type: ignore[attr-defined]
+        aqt_qt_mod.Qt = types.SimpleNamespace(  # type: ignore[attr-defined]
+            ToolBarArea=types.SimpleNamespace(TopToolBarArea=TOP_AREA, BottomToolBarArea=BOTTOM_AREA),
+            ToolButtonStyle=types.SimpleNamespace(ToolButtonIconOnly=0, ToolButtonTextUnderIcon=3),
+            FocusPolicy=types.SimpleNamespace(NoFocus=0),
+            FocusReason=types.SimpleNamespace(OtherFocusReason=7),
+            ApplicationState=types.SimpleNamespace(ApplicationActive=ACTIVE, ApplicationInactive=INACTIVE),
+            ScrollBarPolicy=types.SimpleNamespace(ScrollBarAlwaysOff=1),
+            WidgetAttribute=types.SimpleNamespace(WA_InputMethodEnabled=WA_IME),
+        )
+
+        aqt_theme_mod = types.ModuleType("aqt.theme")
+        aqt_theme_mod.theme_manager = types.SimpleNamespace(night_mode=False)  # type: ignore[attr-defined]
+
+        aqt_utils_mod = types.ModuleType("aqt.utils")
+        aqt_utils_mod.tooltip = lambda *_a, **_kw: None  # type: ignore[attr-defined]
+
+        qta_mod = types.ModuleType("src.qtawesome")
+        qta_mod.icon = lambda *args, **kwargs: ("icon", args, kwargs)  # type: ignore[attr-defined]
+        qta_mod.reset_cache = lambda: None  # type: ignore[attr-defined]
+
+        import src as src_pkg
+
+        had_fb = hasattr(src_pkg, "fastbar")
+        orig_fb = getattr(src_pkg, "fastbar", None)
+        had_qta = hasattr(src_pkg, "qtawesome")
+        orig_qta = getattr(src_pkg, "qtawesome", None)
+
+        patched = {
+            "aqt": aqt_mod,
+            "aqt.qt": aqt_qt_mod,
+            "aqt.theme": aqt_theme_mod,
+            "aqt.utils": aqt_utils_mod,
+            "src.qtawesome": qta_mod,
+        }
+        with mock.patch.dict(sys.modules, patched):
+            sys.modules.pop("src.fastbar", None)
+            try:
+                fb = importlib.import_module("src.fastbar")
+                yield {
+                    "fastbar": fb,
+                    "app": app_inst,
+                    "QGuiApplication": _FakeQGuiApplication,
+                    "QEvent": aqt_qt_mod.QEvent,
+                    "Qt": aqt_qt_mod.Qt,
+                    "QSizePolicy": aqt_qt_mod.QSizePolicy,
+                    "state_box": state_box,
+                    "im": im_obj,
+                    "scroll_areas": created_scroll_areas,
+                    "toolbars": created_toolbars,
+                    "timers": single_shot_callbacks,
+                }
+            finally:
+                if "src.fastbar" in sys.modules:
+                    try:
+                        sys.modules["src.fastbar"]._teardown_global_tracking()
+                    except Exception:
+                        pass
+                sys.modules.pop("src.fastbar", None)
+                if had_fb:
+                    setattr(src_pkg, "fastbar", orig_fb)
+                elif hasattr(src_pkg, "fastbar"):
+                    delattr(src_pkg, "fastbar")
+                if had_qta:
+                    setattr(src_pkg, "qtawesome", orig_qta)
+                elif hasattr(src_pkg, "qtawesome"):
+                    delattr(src_pkg, "qtawesome")
+
+    return _ctx()
+
+
+class _PR4Browser:
+    def __init__(self, width: int = 430, *, margins: tuple[int, int, int, int] = (0, 0, 0, 0)) -> None:
+        self._width = width
+        self._margins = margins
+        self._visible = True
+        self.destroyed = _Sig()
+        self.safe_area_sig = _Sig()
+        self.orient_sig = _Sig()
+        self.geom_sig = _Sig()
+        self.event_filters: list[Any] = []
+        self.toolbar_areas: dict[Any, Any] = {}
+        self.add_toolbar_calls: list[tuple[Any, Any]] = []
+        self.search_edit = type("QLineEdit", (), {"lineEdit": lambda _s: None})()
+        self.form = type("Form", (), {"searchEdit": self.search_edit})()
+
+    def width(self) -> int:
+        return self._width
+
+    def isVisible(self) -> bool:
+        return self._visible
+
+    def isWindow(self) -> bool:
+        return True
+
+    def isWidgetType(self) -> bool:
+        return True
+
+    def windowType(self) -> str:
+        return "Window"
+
+    def windowHandle(self) -> Any:
+        b = self
+        return type(
+            "H",
+            (),
+            {
+                "safeAreaMargins": lambda _s: b._margins,
+                "safeAreaMarginsChanged": b.safe_area_sig,
+            },
+        )()
+
+    def screen(self) -> Any:
+        b = self
+        return type(
+            "Scr",
+            (),
+            {
+                "availableGeometry": lambda _s: type("G", (), {"width": lambda _g: b._width})(),
+                "orientationChanged": b.orient_sig,
+                "geometryChanged": b.geom_sig,
+            },
+        )()
+
+    def installEventFilter(self, ef: Any) -> None:
+        self.event_filters.append(ef)
+
+    def removeEventFilter(self, ef: Any) -> None:
+        if ef in self.event_filters:
+            self.event_filters.remove(ef)
+
+    def addToolBar(self, area: Any, tb: Any) -> None:
+        self.add_toolbar_calls.append((area, tb))
+        self.toolbar_areas[tb] = area
+
+    def toolBarArea(self, tb: Any) -> Any:
+        return self.toolbar_areas.get(tb)
+
+
+class TestPR13AuditRegressions(unittest.TestCase):
+    def test_live_app_state_changed_restores_keyboard_hidden_toolbar_even_if_im_lingers(self) -> None:
+        content_box = {"w": 320}
+        with _make_pr4_fastbar_env(content_width_box=content_box, im_present=True, initial_im_visible=True) as env:
+            fb = env["fastbar"]
+            app = env["app"]
+            Qt = env["Qt"]
+            box = env["state_box"]
+
+            # Prove unbound class descriptor has NO .connect (faithful PyQt6).
+            self.assertFalse(hasattr(env["QGuiApplication"].applicationStateChanged, "connect"))
+            self.assertTrue(hasattr(app.applicationStateChanged, "connect"))
+
+            b = _PR4Browser(width=430)
+            box["top_levels"] = [b]
+            box["active_window"] = None  # 5-condition native iOS web-editor state
+            box["focus_widget"] = None
+            fb._CURRENT_CONFIG["profiles"]["mobile"]["keyboard_auto_hide"] = True
+
+            ctrl = fb.BrowserToolbarController(b)
+            ctrl.attach()
+            self.assertEqual(len(app.applicationStateChanged.slots), 1)
+            self.assertTrue(ctrl._keyboard_hidden)
+            self.assertFalse(ctrl.toolbar.isVisible())
+
+            # Leave ApplicationActive while im.isVisible() LINGERS True -> toolbar MUST restore!
+            box["app_state"] = Qt.ApplicationState.ApplicationInactive
+            app.applicationStateChanged.emit(Qt.ApplicationState.ApplicationInactive)
+            self.assertTrue(env["im"].isVisible())
+            self.assertFalse(ctrl._keyboard_hidden)
+            self.assertTrue(ctrl.toolbar.isVisible())
+
+            # Return to foreground while im still visible -> hides again.
+            box["app_state"] = Qt.ApplicationState.ApplicationActive
+            app.applicationStateChanged.emit(Qt.ApplicationState.ApplicationActive)
+            self.assertTrue(ctrl._keyboard_hidden)
+            self.assertFalse(ctrl.toolbar.isVisible())
+
+            # Cleanup disconnects live app.applicationStateChanged cleanly.
+            ctrl.cleanup()
+            self.assertEqual(len(app.applicationStateChanged.slots), 0)
+            self.assertEqual(app.applicationStateChanged.disconnect_calls, 1)
+
+    def test_editable_focus_helper_and_focus_changed_fallback_when_im_is_none(self) -> None:
+        from src.toolbar import is_editable_widget
+
+        class QLineEdit:
+            def __init__(self, ro: bool = False) -> None:
+                self._ro = ro
+            def isReadOnly(self) -> bool:
+                return self._ro
+
+        class QTextEdit:
+            pass
+
+        class QPlainTextEdit:
+            pass
+
+        class QComboBox:
+            def __init__(self, editable: bool) -> None:
+                self._ed = editable
+            def isEditable(self) -> bool:
+                return self._ed
+
+        class _ImeWidget:
+            def testAttribute(self, attr: Any) -> bool:
+                return attr == 14
+
+        class _Button:
+            def testAttribute(self, _attr: Any) -> bool:
+                return False
+
+        self.assertTrue(is_editable_widget(QLineEdit()))
+        self.assertFalse(is_editable_widget(QLineEdit(ro=True)))
+        self.assertTrue(is_editable_widget(QTextEdit()))
+        self.assertTrue(is_editable_widget(QPlainTextEdit()))
+        self.assertTrue(is_editable_widget(QComboBox(True)))
+        self.assertFalse(is_editable_widget(QComboBox(False)))
+        self.assertTrue(is_editable_widget(_ImeWidget(), wa_input_method_enabled=14))
+        self.assertFalse(is_editable_widget(_Button(), wa_input_method_enabled=14))
+        self.assertFalse(is_editable_widget(None))
+
+        # Live src.fastbar focusChanged fallback wiring when im is None.
+        content_box = {"w": 320}
+        with _make_pr4_fastbar_env(content_width_box=content_box, im_present=False) as env:
+            fb = env["fastbar"]
+            app = env["app"]
+            box = env["state_box"]
+            fb._CURRENT_CONFIG["profiles"]["mobile"]["keyboard_auto_hide"] = True
+
+            b1 = _PR4Browser(width=430)
+            b2 = _PR4Browser(width=430)
+            b1_search = type("QLineEdit", (), {"window": lambda _s: b1, "parent": lambda _s: None})()
+            b1.search_edit = b1_search
+            b1.form.searchEdit = b1_search
+            b1_edit = type("QLineEdit", (), {"window": lambda _s: b1, "parent": lambda _s: None})()
+            b2_edit = type("QLineEdit", (), {"window": lambda _s: b2, "parent": lambda _s: None})()
+            b1_btn = type("QPushButton", (), {"window": lambda _s: b1, "parent": lambda _s: None})()
+
+            box["top_levels"] = [b1, b2]
+            box["active_window"] = b1
+
+            c1 = fb.BrowserToolbarController(b1)
+            c2 = fb.BrowserToolbarController(b2)
+            c1.attach()
+            c2.attach()
+
+            # Initial programmatic setupSearch focus on first open is ignored.
+            box["focus_widget"] = b1_search
+            app.focusChanged.emit(None, b1_search)
+            self.assertFalse(c1._keyboard_hidden)
+            self.assertFalse(c2._keyboard_hidden)
+
+            # Subsequent focus on searchEdit hides b1.
+            app.focusChanged.emit(b1_btn, b1_search)
+            self.assertTrue(c1._keyboard_hidden)
+            self.assertFalse(c2._keyboard_hidden)
+
+            # Moving focus to non-editable widget restores b1.
+            box["focus_widget"] = b1_btn
+            app.focusChanged.emit(b1_search, b1_btn)
+            self.assertFalse(c1._keyboard_hidden)
+
+            # Focus moves to editable widget in b1 -> hides b1.
+            box["focus_widget"] = b1_edit
+            app.focusChanged.emit(b1_btn, b1_edit)
+            self.assertTrue(c1._keyboard_hidden)
+            self.assertFalse(c2._keyboard_hidden)
+
+            # Focus moves to editable widget in b2 -> clears b1 and hides b2.
+            box["active_window"] = b2
+            box["focus_widget"] = b2_edit
+            app.focusChanged.emit(b1_edit, b2_edit)
+            self.assertFalse(c1._keyboard_hidden)
+            self.assertTrue(c2._keyboard_hidden)
+
+            # Focus cleared (None) -> restores b2.
+            box["focus_widget"] = None
+            app.focusChanged.emit(b2_edit, None)
+            self.assertFalse(c1._keyboard_hidden)
+            self.assertFalse(c2._keyboard_hidden)
+
+            c1.cleanup()
+            c2.cleanup()
+
+    def test_delayed_safe_area_and_screen_signals_recalculate_padding_and_scroll(self) -> None:
+        content_box = {"w": 360}
+        with _make_pr4_fastbar_env(content_width_box=content_box) as env:
+            fb = env["fastbar"]
+            fb._CURRENT_CONFIG["profiles"]["mobile"]["placement"] = "bottom"
+
+            b = _PR4Browser(width=430, margins=(0, 0, 0, 0))
+            ctrl = fb.BrowserToolbarController(b)
+            ctrl.attach()
+            self.assertFalse(ctrl._scroll_mode)
+            self.assertEqual(ctrl.toolbar.contents_margins, (0, 0, 0, 0))
+
+            # Delayed safe-area insets arrive (usable = 430 - 44 - 44 = 342 < 360) -> scroll MUST enable!
+            b._margins = (44, 0, 44, 34)
+            b.safe_area_sig.emit(b._margins)
+            self.assertEqual(ctrl.toolbar.contents_margins, (44, 0, 44, 34))
+            self.assertTrue(ctrl._scroll_mode)
+
+            # Orientation / geometry change clears insets (usable = 430 >= 360) -> scroll MUST disable!
+            b._margins = (0, 0, 0, 0)
+            b.orient_sig.emit(1)
+            self.assertEqual(ctrl.toolbar.contents_margins, (0, 0, 0, 0))
+            self.assertFalse(ctrl._scroll_mode)
+
+            b._margins = (44, 0, 44, 21)
+            b.geom_sig.emit((0, 0, 430, 800))
+            self.assertEqual(ctrl.toolbar.contents_margins, (44, 0, 44, 21))
+            self.assertTrue(ctrl._scroll_mode)
+
+            ctrl.cleanup()
+
+    def test_font_change_events_invalidate_and_remeasure_scroll_overflow(self) -> None:
+        content_box = {"w": 340}
+        with _make_pr4_fastbar_env(content_width_box=content_box) as env:
+            fb = env["fastbar"]
+            QEvent = env["QEvent"]
+
+            b = _PR4Browser(width=430)
+            ctrl = fb.BrowserToolbarController(b)
+            ctrl.attach()
+            self.assertFalse(ctrl._scroll_mode)
+            self.assertEqual(ctrl._content_width_hint, 340)
+
+            ef = b.event_filters[0]
+            # Dynamic Type grows content past 430 px -> FontChange MUST re-measure & enable scroll!
+            content_box["w"] = 520
+            ef.eventFilter(b, type("Ev", (), {"type": lambda _s: QEvent.Type.FontChange})())
+            self.assertEqual(ctrl._content_width_hint, 520)
+            self.assertTrue(ctrl._scroll_mode)
+
+            # ApplicationFontChange shrinks content back below 430 px -> re-measures & disables scroll!
+            content_box["w"] = 340
+            ef.eventFilter(b, type("Ev", (), {"type": lambda _s: QEvent.Type.ApplicationFontChange})())
+            self.assertEqual(ctrl._content_width_hint, 340)
+            self.assertFalse(ctrl._scroll_mode)
+
+            ctrl.cleanup()
+
+    def test_scroll_container_never_inflates_430px_viewport_to_958px_content(self) -> None:
+        content_box = {"w": 958}
+        with _make_pr4_fastbar_env(content_width_box=content_box) as env:
+            fb = env["fastbar"]
+            QSizePolicy = env["QSizePolicy"]
+            fb._CURRENT_CONFIG["profiles"]["mobile"]["placement"] = "bottom"
+
+            b = _PR4Browser(width=430, margins=(4, 0, 4, 34))
+            ctrl = fb.BrowserToolbarController(b)
+            ctrl.attach()
+
+            self.assertTrue(ctrl._scroll_mode)
+            self.assertEqual(b.width(), 430)
+            self.assertEqual(ctrl._content_width_hint, 958)
+
+            sa = ctrl._scroll_area
+            self.assertIsNotNone(sa)
+            self.assertEqual(sa.fixed_width_calls, [])
+            self.assertEqual(sa.minimum_width, 0)
+            self.assertEqual(sa.sizeHint().width(), 0)
+            self.assertEqual(sa.minimumSizeHint().width(), 0)
+            self.assertEqual(sa.size_policy, (QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed))
+
+            # Outer toolbar never received direct button actions or hard setMaximumHeight cap.
+            self.assertEqual(ctrl.toolbar.direct_action_adds, [])
+            self.assertEqual(ctrl.toolbar.max_height_calls, [])
+            self.assertEqual(ctrl.toolbar.contents_margins, (4, 0, 4, 34))
+
+            ctrl.cleanup()
+
+
 if __name__ == "__main__":
     unittest.main()

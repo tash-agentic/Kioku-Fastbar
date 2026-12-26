@@ -386,8 +386,159 @@ def should_enable_scroll(content_width: float, viewport_width: float) -> bool:
 
 
 def effective_max_height(base_max_height: int, pad_bottom: int) -> int:
-    """Include bottom safe-area inset in QToolBar maximumHeight so buttons are never crushed."""
+    """Height-budget helper including bottom safe-area inset.
+
+    Must NOT be passed to ``QToolBar.setMaximumHeight`` on the outer toolbar,
+    so native Qt ``»`` overflow expansion is never hard-clipped.
+    """
     return int(base_max_height) + max(0, int(pad_bottom))
+
+
+def build_scroll_wrapper_qss(*, night_mode: bool) -> str:
+    """Valid Qt 6 QSS (zero ``!important``) for the outer QToolBar wrapping QScrollArea."""
+    c = theme_colors(night_mode)
+    return (
+        f"QToolBar#KiokuFastbar {{"
+        f" background-color: {c['bg']};"
+        f" border: 0px;"
+        f" border-bottom: 1px solid {c['border']};"
+        f" padding: 0px;"
+        f" margin: 0px;"
+        f"}}"
+    )
+
+
+def measure_toolbar_content_width(toolbar: Any) -> int:
+    """Measure margin-free toolbar content width without resizing any parent window."""
+    if toolbar is None or _is_obj_deleted(toolbar):
+        return 0
+    if callable(getattr(toolbar, "ensurePolished", None)):
+        try:
+            toolbar.ensurePolished()
+        except (AttributeError, RuntimeError):
+            pass
+
+    btn_sum = 0
+    actions_fn = getattr(toolbar, "actions", None)
+    widget_for_fn = getattr(toolbar, "widgetForAction", None)
+    if callable(actions_fn) and callable(widget_for_fn):
+        try:
+            acts = list(actions_fn())
+        except (AttributeError, RuntimeError, TypeError):
+            acts = []
+        for act in acts:
+            try:
+                w = widget_for_fn(act)
+                if w is not None and not _is_obj_deleted(w) and callable(getattr(w, "sizeHint", None)):
+                    sh = w.sizeHint()
+                    ww = int(sh.width()) if sh is not None and callable(getattr(sh, "width", None)) else 0
+                    if ww > 0:
+                        btn_sum += ww
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                continue
+
+    hint_w = 0
+    size_hint_fn = getattr(toolbar, "sizeHint", None)
+    if callable(size_hint_fn):
+        try:
+            sh = size_hint_fn()
+            raw_w = int(sh.width()) if sh is not None and callable(getattr(sh, "width", None)) else 0
+            margins_w = 0
+            margins_fn = getattr(toolbar, "contentsMargins", None)
+            if callable(margins_fn):
+                m = margins_fn()
+                if m is not None:
+                    left = int(m.left()) if callable(getattr(m, "left", None)) else 0
+                    right = int(m.right()) if callable(getattr(m, "right", None)) else 0
+                    margins_w = max(0, left) + max(0, right)
+            hint_w = max(0, raw_w - margins_w)
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            hint_w = 0
+
+    return max(hint_w, btn_sum)
+
+
+_EDITABLE_CLASS_NAMES: frozenset[str] = frozenset({
+    "QLineEdit",
+    "QTextEdit",
+    "QPlainTextEdit",
+    "QAbstractSpinBox",
+    "QSpinBox",
+    "QDoubleSpinBox",
+    "QDateTimeEdit",
+})
+
+
+def is_editable_widget(widget: Any, *, wa_input_method_enabled: Any = None) -> bool:
+    """Detect whether ``widget`` accepts text input for the ``im is None`` fallback."""
+    if widget is None or _is_obj_deleted(widget):
+        return False
+    is_ro = getattr(widget, "isReadOnly", None)
+    if callable(is_ro):
+        try:
+            if bool(is_ro()):
+                return False
+        except (AttributeError, RuntimeError):
+            return False
+    is_ed = getattr(widget, "isEditable", None)
+    if callable(is_ed):
+        try:
+            return bool(is_ed())
+        except (AttributeError, RuntimeError):
+            return False
+    for cls in type(widget).__mro__:
+        if cls.__name__ in _EDITABLE_CLASS_NAMES:
+            return True
+    test_attr = getattr(widget, "testAttribute", None)
+    if callable(test_attr):
+        wa_flag = wa_input_method_enabled
+        if wa_flag is None:
+            try:
+                from aqt.qt import Qt as _Qt  # type: ignore[import-not-found]
+
+                wa_flag = getattr(getattr(_Qt, "WidgetAttribute", None), "WA_InputMethodEnabled", None)
+            except ImportError:
+                wa_flag = None
+        if wa_flag is not None:
+            try:
+                if bool(test_attr(wa_flag)):
+                    return True
+            except (AttributeError, RuntimeError, TypeError):
+                return False
+    return False
+
+
+def is_browser_search_edit_widget(browser: Any, widget: Any) -> bool:
+    """Return True if ``widget`` is ``browser.form.searchEdit`` or its lineEdit/child."""
+    if browser is None or widget is None or _is_obj_deleted(browser) or _is_obj_deleted(widget):
+        return False
+    form = getattr(browser, "form", None)
+    search_edit = getattr(form, "searchEdit", None) if form is not None else None
+    if search_edit is None or _is_obj_deleted(search_edit):
+        return False
+    if widget is search_edit:
+        return True
+    le_fn = getattr(search_edit, "lineEdit", None)
+    if callable(le_fn):
+        try:
+            if widget is le_fn():
+                return True
+        except (AttributeError, RuntimeError):
+            pass
+    cur = widget
+    for _ in range(4):
+        parent_fn = getattr(cur, "parent", None)
+        if not callable(parent_fn):
+            break
+        try:
+            cur = parent_fn()
+        except (AttributeError, RuntimeError):
+            break
+        if cur is None or _is_obj_deleted(cur):
+            break
+        if cur is search_edit:
+            return True
+    return False
 
 
 def usable_viewport_width(browser_width: float, left_margin: int, right_margin: int) -> int:
@@ -762,10 +913,18 @@ class KeyboardAutoHideController:
         self._im_visible = visible
         self.recompute_all()
 
+    def registered_browser_ids(self) -> tuple[int, ...]:
+        return tuple(self._entries.keys())
+
+    def has_input_method(self) -> bool:
+        return self._im_visible is not None
+
     def set_editable_focus(self, browser_id: int, focused: bool, *, is_initial_setup_search: bool = False) -> None:
         if is_initial_setup_search and browser_id not in self._initial_focus_ignored:
             self._initial_focus_ignored.add(browser_id)
             return
+        if focused:
+            self._initial_focus_ignored.add(browser_id)
         self._editable_focused[browser_id] = bool(focused)
         if self._im_visible is None:
             self.recompute_for(browser_id)
