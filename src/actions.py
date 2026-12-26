@@ -171,11 +171,12 @@ def is_editor_ready(browser: Any) -> bool:
 def _menu_flag_enabled(browser: Any) -> bool:
     form = getattr(browser, "form", None)
     menu_flag = getattr(form, "menuFlag", None) if form is not None else None
-    if menu_flag is None:
+    if menu_flag is None or is_qt_deleted(menu_flag):
         return False
     try:
         return bool(menu_flag.isEnabled())
-    except Exception:
+    except (AttributeError, RuntimeError, TypeError) as exc:
+        logger.debug("Kioku Fastbar: menuFlag.isEnabled() failed: %s", exc)
         return False
 
 
@@ -195,8 +196,8 @@ def get_flag_labels(mw_obj: Any = None) -> dict[int, str]:
             label = getattr(flag, "label", None)
             if isinstance(num, int) and 1 <= num <= 7 and isinstance(label, str) and label.strip():
                 defaults[num] = label.strip()
-    except Exception:
-        pass
+    except (AttributeError, RuntimeError, TypeError) as exc:
+        logger.warning("Kioku Fastbar: failed to read dynamic flag labels from mw.flags.all(): %s", exc)
     return defaults
 
 
@@ -257,6 +258,7 @@ def compute_action_state(
     browser: Any,
     *,
     native_action: Any = None,
+    flag_labels: Optional[dict[int, str]] = None,
 ) -> ActionRuntimeState:
     """Single authoritative state evaluator per action.
 
@@ -290,26 +292,30 @@ def compute_action_state(
         return ActionRuntimeState(enabled=has_sel, checked=buried, checkable=True, tooltip=spec.full_label)
 
     # Flag 1..7: computed predicate ALWAYS authoritative over native actionRed_Flag.isEnabled()
+    # Dynamic labels from mw.flags.all() take precedence over native_action.text().
     if spec.flag_index is not None:
         has_card = getattr(browser, "current_card", None) is not None and live_current_card(browser) is not None
         enabled = _menu_flag_enabled(browser) and has_card
         checkable = False
         checked = False
         text: Optional[str] = None
-        if native_action is not None:
+        if flag_labels and isinstance(flag_labels.get(spec.flag_index), str) and flag_labels[spec.flag_index].strip():
+            text = flag_labels[spec.flag_index].strip()
+        if native_action is not None and not is_qt_deleted(native_action):
             try:
                 checkable = bool(native_action.isCheckable())
                 checked = bool(native_action.isChecked()) if checkable else False
-            except Exception:
-                pass
-            text_fn = getattr(native_action, "text", None)
-            if callable(text_fn):
-                try:
-                    raw_text = text_fn()
-                    if isinstance(raw_text, str) and raw_text.strip():
-                        text = raw_text.replace("&", "").strip()
-                except Exception:
-                    pass
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                logger.debug("Kioku Fastbar: failed reading flag %d check state: %s", spec.flag_index, exc)
+            if text is None:
+                text_fn = getattr(native_action, "text", None)
+                if callable(text_fn):
+                    try:
+                        raw_text = text_fn()
+                        if isinstance(raw_text, str) and raw_text.strip():
+                            text = raw_text.replace("&", "").strip()
+                    except (AttributeError, RuntimeError, TypeError) as exc:
+                        logger.debug("Kioku Fastbar: failed reading flag %d text: %s", spec.flag_index, exc)
         return ActionRuntimeState(enabled=enabled, checked=checked, checkable=checkable, tooltip=text or spec.full_label, text=text)
 
     # Clear Flag: computed predicate requires selection AND cached+live current card

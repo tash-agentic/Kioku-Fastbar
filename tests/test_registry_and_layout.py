@@ -203,14 +203,21 @@ class TestRegistryAndMobileBudget(unittest.TestCase):
         self.assertEqual(slots_by_sel[1], slots_by_sel[2])
         self.assertEqual(desktop_slots_by_sel[0], desktop_slots_by_sel[1])
         self.assertEqual(desktop_slots_by_sel[1], desktop_slots_by_sel[2])
-        # Captions <= 5 chars on all 8 mobile default slots
+        self.assertEqual(len(GROUP_IDS), 5)
+        # Captions <= 5 chars on all 8 mobile default slots and each slot <= 46 pt at 375 pt
+        from src.config import MOBILE_DEFAULT_MAX_SLOT_WIDTH_375_PT, estimate_slot_width_pt
+
         for slot in slots_by_sel[0]:
             lbl = ACTION_SPECS[slot.action_id].short_label if isinstance(slot, ButtonSlot) else GROUP_SPECS[slot.group_id].short_label
             self.assertLessEqual(len(lbl), 5, f"Slot label too long: {lbl!r}")
+            self.assertLessEqual(estimate_slot_width_pt(slot, "short_labels"), MOBILE_DEFAULT_MAX_SLOT_WIDTH_375_PT)
         fits = mobile_default_fits_widths(slots_by_sel[0], density="short_labels")
         self.assertTrue(all(fits.values()), f"est={estimate_toolbar_width_pt(slots_by_sel[0], 'short_labels')} fits={fits}")
         self.assertEqual(effective_icon_size_pt("short_labels", "medium"), 20)
         self.assertLessEqual(effective_toolbar_height_pt("short_labels", "medium"), 48)
+        self.assertEqual(effective_toolbar_height_pt("compact", "small"), 40)
+        self.assertEqual(effective_toolbar_height_pt("compact", "medium"), 42)
+        self.assertEqual(effective_toolbar_height_pt("compact", "large"), 44)
         self.assertIn("menu-indicator", build_toolbar_qss(night_mode=False, density="short_labels"))
         self.assertNotIn("!important", build_toolbar_qss(night_mode=True, density="short_labels"))
 
@@ -263,9 +270,14 @@ class TestFlagsPreviewAndViewCycleB4(unittest.TestCase):
         self.assertFalse(compute_action_state("flag_clear", b).enabled)
         self.assertFalse(trigger_clear_flag(b))
 
-        # Restoring live card enables both.
+        # Restoring live card enables both; mw.flags.all() label takes precedence over native_action.text().
         b.table._cur = object()
-        self.assertTrue(compute_action_state("flag_1", b).enabled)
+        st_dyn = compute_action_state("flag_1", b, native_action=b.form.actionRed_Flag, flag_labels={1: "Urgent"})
+        self.assertTrue(st_dyn.enabled)
+        self.assertEqual(st_dyn.text, "Urgent")
+        self.assertEqual(st_dyn.tooltip, "Urgent")
+        self.assertTrue(trigger_flag_action(b, 1))
+        self.assertEqual(b.form.actionRed_Flag.trigger_count, 1)
         self.assertTrue(compute_action_state("flag_clear", b).enabled)
         self.assertTrue(trigger_clear_flag(b))
         self.assertEqual(b.flags_set, [0])

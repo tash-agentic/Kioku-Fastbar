@@ -296,6 +296,7 @@ class BrowserToolbarController:
         self._active_profile: str = "desktop"
         self._proxies: dict[str, Any] = {}
         self._menu_proxy_ids: set[str] = set()
+        self._flag_labels: dict[int, str] = {}
         self._dropdowns: dict[str, tuple[Any, tuple[str, ...]]] = {}
         self._proxy_enabled: dict[str, bool] = {}
         self._owned_items: OwnedToolbarItems = OwnedToolbarItems()
@@ -450,6 +451,9 @@ class BrowserToolbarController:
 
     def _on_selection_changed(self, *_args: Any) -> None:
         self.delete_coordinator.on_selection_or_row_changed()
+        browser = self._browser()
+        if browser is not None:
+            self.view_cycle.reconcile(browser)
         self.refresh_all_states()
 
     def _on_browser_destroyed(self, *_args: Any) -> None:
@@ -554,6 +558,7 @@ class BrowserToolbarController:
         night_mode = _is_night_mode()
         presence_map = compute_presence_map(browser, include_pr2=True)
         flag_labels_map = get_flag_labels(mw)
+        self._flag_labels = flag_labels_map
         flag_labels_sig = tuple(sorted(flag_labels_map.items()))
         sig = compute_render_signature(
             active_profile=active_profile,
@@ -683,7 +688,7 @@ class BrowserToolbarController:
         self._syncing_proxy = True
         try:
             native = resolve_native_action(browser, action_id)
-            state = compute_action_state(action_id, browser, native_action=native)
+            state = compute_action_state(action_id, browser, native_action=native, flag_labels=self._flag_labels)
             self._apply_proxy_state(action_id, proxy, state)
             self.refresh_all_dropdowns()
         finally:
@@ -707,7 +712,7 @@ class BrowserToolbarController:
                 if is_qt_deleted(proxy):
                     continue
                 native = resolve_native_action(browser, aid)
-                state = compute_action_state(aid, browser, native_action=native)
+                state = compute_action_state(aid, browser, native_action=native, flag_labels=self._flag_labels)
                 self._apply_proxy_state(aid, proxy, state)
             self.refresh_all_dropdowns()
         finally:
