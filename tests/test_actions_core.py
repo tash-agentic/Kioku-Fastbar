@@ -1220,38 +1220,6 @@ class TestFastbarControllerFixes(unittest.TestCase):
                 queue.pop()()
                 refresh_b.assert_called_once_with()
 
-    def test_queued_operation_preserves_editor_only_after_cleanup(self) -> None:
-        with _controller_fastbar_env() as env:
-            fb = env["fastbar"]
-            queue = env["single_shot_callbacks"]
-            closing_browser, active_browser = _ControllerBrowser(), _ControllerBrowser()
-            closing = fb.BrowserToolbarController(closing_browser)
-            active = fb.BrowserToolbarController(active_browser)
-            fb._CONTROLLERS.update({closing_browser: closing, active_browser: active})
-
-            for browser, ctrl in ((closing_browser, closing), (active_browser, active)):
-                browser.singleCard = True
-                ctrl.trigger_action("view_cycle")
-                ctrl.trigger_action("view_cycle")
-                self.assertEqual(ctrl.view_cycle.requested_mode, "editor_only")
-                self.assertFalse(browser.table_pane.isVisible())
-                self.assertTrue(browser.editor_pane.isVisible())
-                browser.table._n_sel = 0
-
-            fb._on_operation_did_execute()
-            self.assertEqual(len(queue), 2)
-            closing.cleanup()
-            while queue:
-                queue.pop(0)()
-
-            self.assertEqual(closing.view_cycle.requested_mode, "editor_only")
-            self.assertFalse(closing_browser.table_pane.isVisible())
-            self.assertTrue(closing_browser.editor_pane.isVisible())
-            self.assertEqual(active.view_cycle.requested_mode, "split")
-            self.assertTrue(active_browser.table_pane.isVisible())
-            self.assertFalse(active_browser.editor_pane.isVisible())
-            active.cleanup()
-
     def test_live_instance_application_state_changed_cancels_delete_and_cleans_up(self) -> None:
         with _controller_fastbar_env() as env:
             fastbar = env["fastbar"]

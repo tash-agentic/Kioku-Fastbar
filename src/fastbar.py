@@ -65,6 +65,7 @@ from .actions import (
     DeleteCoordinator,
     FLAG_SWATCH_COLORS,
     ViewCycleController,
+    _default_reveal_table_and_focus,
     compute_action_state,
     compute_dropdown_enabled,
     compute_presence_map,
@@ -668,6 +669,12 @@ class BrowserToolbarController:
         finally:
             self._syncing_proxy = False
 
+    def _reveal_table_for_delete(self, browser: Any) -> None:
+        table_pane, _ = self.view_cycle._get_panes(browser)
+        if table_pane is not None and not table_pane.isVisible():
+            self.view_cycle.requested_mode = "split"
+        _default_reveal_table_and_focus(browser)
+
     def trigger_action(self, action_id: str) -> None:
         browser = self._browser()
         if browser is None or self._cleaned_up:
@@ -714,6 +721,7 @@ class BrowserToolbarController:
                 confirm_delete=confirm,
                 show_tooltip=lambda msg: tooltip(msg, parent=browser),
                 layout_snapshotter=lambda b: (self.view_cycle.requested_mode, _snapshot_browser_layout(b)),
+                layout_revealer=self._reveal_table_for_delete,
                 layout_restorer=lambda b, snap: (
                     setattr(self.view_cycle, "requested_mode", snap[0]),
                     _restore_browser_layout(b, snap[1]) if snap[1] is not None else None,

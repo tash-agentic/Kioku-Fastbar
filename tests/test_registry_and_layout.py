@@ -709,6 +709,7 @@ def _pr2_fastbar_env(initial_flags: list[Any]) -> Iterator[dict[str, Any]]:
     aqt_qt_mod = types.ModuleType("aqt.qt")
     aqt_qt_mod.QAction = _QAction  # type: ignore[attr-defined]
     aqt_qt_mod.QApplication = _QApplication  # type: ignore[attr-defined]
+    aqt_qt_mod.QGuiApplication = _QApplication  # type: ignore[attr-defined]
     aqt_qt_mod.QDialog = _Obj  # type: ignore[attr-defined]
     aqt_qt_mod.QDialogButtonBox = types.SimpleNamespace(  # type: ignore[attr-defined]
         ButtonRole=types.SimpleNamespace(ResetRole=1),
@@ -782,6 +783,130 @@ def _pr2_fastbar_env(initial_flags: list[Any]) -> Iterator[dict[str, Any]]:
                 setattr(src_pkg, "qtawesome", orig_qta)
             elif hasattr(src_pkg, "qtawesome"):
                 delattr(src_pkg, "qtawesome")
+
+
+class TestQueuedOperationLayout(unittest.TestCase):
+    def test_queued_operation_preserves_editor_only_after_cleanup(self) -> None:
+        with _pr2_fastbar_env([]) as env:
+            fb = env["fastbar"]
+            queue = env["single_shot_callbacks"]
+            closing_browser, active_browser = _HookBrowser(), _HookBrowser()
+            closing = fb.BrowserToolbarController(closing_browser)
+            active = fb.BrowserToolbarController(active_browser)
+            fb._CONTROLLERS.update({closing_browser: closing, active_browser: active})
+
+            for browser, ctrl in ((closing_browser, closing), (active_browser, active)):
+                browser.singleCard = True
+                ctrl.trigger_action("view_cycle")
+                ctrl.trigger_action("view_cycle")
+                self.assertEqual(ctrl.view_cycle.requested_mode, "editor_only")
+                self.assertFalse(browser.table_pane.isVisible())
+                self.assertTrue(browser.editor_pane.isVisible())
+                browser.table._n_sel = 0
+
+            fb._on_operation_did_execute()
+            self.assertEqual(len(queue), 2)
+            closing.cleanup()
+            while queue:
+                queue.pop(0)()
+
+            self.assertEqual(closing.view_cycle.requested_mode, "editor_only")
+            self.assertFalse(closing_browser.table_pane.isVisible())
+            self.assertTrue(closing_browser.editor_pane.isVisible())
+            self.assertEqual(active.view_cycle.requested_mode, "split")
+            self.assertTrue(active_browser.table_pane.isVisible())
+            self.assertFalse(active_browser.editor_pane.isVisible())
+            active.cleanup()
+
+
+class TestConfirmedDeleteLayout(unittest.TestCase):
+    def _confirmed_delete(
+        self, env: dict[str, Any], mode: str, *, grant_focus: bool = True
+    ) -> tuple[Any, Any, list[tuple[str, bool]]]:
+        fb = env["fastbar"]
+        queue = env["single_shot_callbacks"]
+        browser = _HookBrowser()
+        browser.selected_notes = lambda: [1]
+        browser.editor.call_after_note_saved = queue.append
+        fb._on_browser_will_show(browser)
+        ctrl = fb._CONTROLLERS[browser]
+        self.addCleanup(ctrl.cleanup)
+        while queue:
+            queue.pop(0)()
+        fb._CURRENT_CONFIG["profiles"][ctrl._active_profile]["confirm_delete"] = True
+        for _ in range(("split", "table_only", "editor_only").index(mode)):
+            ctrl.trigger_action("view_cycle")
+        self.assertEqual(ctrl.view_cycle.requested_mode, mode)
+        self.assertEqual(browser.table_pane.isVisible(), mode != "editor_only")
+
+        if mode == "editor_only":
+            browser.form.splitter.sizes = lambda: [0, 600]
+            browser.form.splitter.setSizes = mock.Mock()
+
+        focus_requests: list[tuple[str, bool]] = []
+        focused = None
+
+        def request_focus(_reason: Any) -> None:
+            nonlocal focused
+            focus_requests.append((ctrl.view_cycle.requested_mode, browser.table_pane.isVisible()))
+            if grant_focus:
+                focused = browser.form.tableView
+
+        browser.form.tableView = types.SimpleNamespace(
+            window=lambda: browser,
+            isVisible=browser.table_pane.isVisible,
+            isEnabled=lambda: True,
+            setFocus=request_focus,
+            hasFocus=lambda: focused is browser.form.tableView,
+        )
+        browser.focusWidget = lambda: focused
+        dialog = types.SimpleNamespace(exec=lambda: True)
+        with (
+            mock.patch.object(fb.QApplication, "activeWindow", return_value=browser),
+            mock.patch.object(fb.QApplication, "focusWidget", side_effect=browser.focusWidget),
+            mock.patch("src.actions._default_delete_dialog_factory", return_value=dialog),
+        ):
+            ctrl.trigger_action("delete_note")
+            self.assertEqual(len(queue), 1)
+            self.assertEqual(focus_requests, [])
+            queue.pop(0)()
+        return browser, ctrl, focus_requests
+
+    def test_confirmed_delete_from_editor_only_stays_split_after_row_change(self) -> None:
+        with _pr2_fastbar_env([]) as env:
+            browser, ctrl, requests = self._confirmed_delete(env, "editor_only")
+            self.assertEqual(browser.form.actionDelete.trigger_count, 1)
+            self.assertEqual(ctrl.view_cycle.requested_mode, "split")
+            self.assertEqual(requests, [("split", True)])
+            self.assertTrue(browser.table_pane.isVisible())
+            self.assertTrue(browser.editor_pane.isVisible())
+
+            browser.current_card = browser.table._cur = browser.table._single = object()
+            browser.selected_notes = lambda: [2]
+            env["fastbar"]._on_browser_did_change_row(browser)
+            self.assertEqual(ctrl.view_cycle.requested_mode, "split")
+            self.assertTrue(browser.table_pane.isVisible())
+            self.assertTrue(browser.editor_pane.isVisible())
+
+    def test_confirmed_delete_restores_editor_only_when_focus_fails(self) -> None:
+        with _pr2_fastbar_env([]) as env:
+            browser, ctrl, requests = self._confirmed_delete(env, "editor_only", grant_focus=False)
+            self.assertEqual(browser.form.actionDelete.trigger_count, 0)
+            browser.form.splitter.setSizes.assert_called_once_with([0, 600])
+            self.assertEqual(ctrl.view_cycle.requested_mode, "editor_only")
+            self.assertFalse(browser.table_pane.isVisible())
+            self.assertTrue(browser.editor_pane.isVisible())
+            self.assertEqual(requests, [("split", True)])
+
+    def test_confirmed_delete_preserves_mode_when_table_is_visible(self) -> None:
+        for mode in ("table_only", "split"):
+            with self.subTest(mode=mode), _pr2_fastbar_env([]) as env:
+                browser, ctrl, requests = self._confirmed_delete(env, mode)
+                self.assertEqual(browser.form.actionDelete.trigger_count, 1)
+                self.assertEqual(requests, [(mode, True)])
+                self.assertEqual(ctrl.view_cycle.requested_mode, mode)
+                self.assertTrue(browser.table_pane.isVisible())
+                self.assertEqual(browser.editor_pane.isVisible(), mode == "split")
 
 
 class TestFlagLabelsRealHooksAndOverflowQSS(unittest.TestCase):
