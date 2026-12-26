@@ -564,7 +564,7 @@ def open_settings_dialog(
             content.addWidget(_configure_label(QLabel("Placement", container)))
             content.addWidget(p_combo)
 
-            kb_cb = QCheckBox("Auto-hide when keyboard opens", container)
+            kb_cb = _TouchCheckBox("Auto-hide when keyboard opens", container)
             kb_cb.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
             kb_cb.setMinimumWidth(0)
             kb_cb.setChecked(bool(prof["keyboard_auto_hide"]))

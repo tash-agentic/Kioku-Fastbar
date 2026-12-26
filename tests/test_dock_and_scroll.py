@@ -543,7 +543,10 @@ def _make_pr4_fastbar_env(
             pass
 
         def adjustSize(self) -> None:
-            pass
+            self.resized_width = min(533, self.sizeHint().width())
+
+        def resize(self, width: int, height: int) -> None:
+            self.resized_width = width if self.parent() is not None else min(533, width)
 
         def actions(self) -> list[Any]:
             return list(self._actions)
@@ -610,6 +613,7 @@ def _make_pr4_fastbar_env(
 
         def setWidget(self, w: Any) -> None:
             self.widget_attached = w
+            w.setParent(self._viewport)
 
         def viewport(self) -> Any:
             return self._viewport
@@ -836,22 +840,47 @@ def _make_pr4_fastbar_env(
                     "timers": single_shot_callbacks,
                 }
             finally:
-                if "src.fastbar" in sys.modules:
-                    try:
+                try:
+                    if "src.fastbar" in sys.modules:
                         sys.modules["src.fastbar"]._teardown_global_tracking()
-                    except Exception:
-                        pass
-                sys.modules.pop("src.fastbar", None)
-                if had_fb:
-                    setattr(src_pkg, "fastbar", orig_fb)
-                elif hasattr(src_pkg, "fastbar"):
-                    delattr(src_pkg, "fastbar")
-                if had_qta:
-                    setattr(src_pkg, "qtawesome", orig_qta)
-                elif hasattr(src_pkg, "qtawesome"):
-                    delattr(src_pkg, "qtawesome")
+                finally:
+                    sys.modules.pop("src.fastbar", None)
+                    if had_fb:
+                        setattr(src_pkg, "fastbar", orig_fb)
+                    elif hasattr(src_pkg, "fastbar"):
+                        delattr(src_pkg, "fastbar")
+                    if had_qta:
+                        setattr(src_pkg, "qtawesome", orig_qta)
+                    elif hasattr(src_pkg, "qtawesome"):
+                        delattr(src_pkg, "qtawesome")
 
     return _ctx()
+
+
+class TestFastbarFixture(unittest.TestCase):
+    def test_teardown_failure_propagates_and_restores_modules(self) -> None:
+        import sys
+        from unittest import mock
+
+        import src
+
+        missing = object()
+        module_names = ("aqt", "aqt.qt", "aqt.theme", "aqt.utils", "src.fastbar", "src.qtawesome")
+        original_modules = {name: sys.modules.get(name, missing) for name in module_names}
+        original_fastbar = getattr(src, "fastbar", missing)
+        original_qtawesome = getattr(src, "qtawesome", missing)
+        failure = RuntimeError("fixture teardown failed")
+
+        with self.assertRaises(RuntimeError) as raised:
+            with _make_pr4_fastbar_env(content_width_box={"w": 320}) as env:
+                env["fastbar"]._teardown_global_tracking = mock.Mock(side_effect=failure)
+                src.qtawesome = sys.modules["src.qtawesome"]
+
+        self.assertIs(raised.exception, failure)
+        for name, module in original_modules.items():
+            self.assertIs(sys.modules.get(name, missing), module, name)
+        self.assertIs(getattr(src, "fastbar", missing), original_fastbar)
+        self.assertIs(getattr(src, "qtawesome", missing), original_qtawesome)
 
 
 class _PR4Browser:
@@ -923,6 +952,45 @@ class _PR4Browser:
 
 
 class TestPR13AuditRegressions(unittest.TestCase):
+    def test_prescheduled_search_focus_arriving_after_show_is_ignored_once(self) -> None:
+        with _make_pr4_fastbar_env(content_width_box={"w": 320}, im_present=False) as env:
+            fb = env["fastbar"]
+            browser = _PR4Browser()
+            search = type("QLineEdit", (), {"window": lambda _s: browser})()
+            browser.form.searchEdit = search
+            browser.focusWidget = lambda: search
+            box = env["state_box"]
+            box.update(top_levels=[browser], active_window=browser, focus_widget=None)
+            fb._CURRENT_CONFIG["profiles"]["mobile"]["keyboard_auto_hide"] = True
+            ctrl = fb.BrowserToolbarController(browser)
+            ctrl.attach()
+            ctrl.on_browser_show()
+            box["focus_widget"] = search
+            env["app"].focusChanged.emit(None, search)
+            self.assertFalse(ctrl._keyboard_hidden)
+            box["focus_widget"] = None
+            env["app"].focusChanged.emit(search, None)
+            box["focus_widget"] = search
+            env["app"].focusChanged.emit(None, search)
+            self.assertTrue(ctrl._keyboard_hidden)
+            ctrl.cleanup()
+
+    def test_oversized_toolbar_uses_full_child_width_after_attachment(self) -> None:
+        with _make_pr4_fastbar_env(content_width_box={"w": 648}) as env:
+            fb = env["fastbar"]
+            browser = _PR4Browser(width=600)
+            ctrl = fb.BrowserToolbarController(browser)
+            ctrl.attach()
+            area = ctrl._scroll_area
+            self.assertIsNotNone(area)
+            inner = area.widget_attached
+            # A top-level adjustSize would cap this at 533 on an 800 pt screen.
+            self.assertEqual(inner.resized_width, 648)
+            self.assertEqual(inner.resized_width - browser.width(), 48)
+            self.assertFalse(area.widget_resizable)
+            self.assertEqual(area.minimumSizeHint().width(), 0)
+            ctrl.cleanup()
+
     def test_live_app_state_changed_restores_keyboard_hidden_toolbar_even_if_im_lingers(self) -> None:
         content_box = {"w": 320}
         with _make_pr4_fastbar_env(content_width_box=content_box, im_present=True, initial_im_visible=True) as env:

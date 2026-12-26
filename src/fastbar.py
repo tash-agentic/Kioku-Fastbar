@@ -197,6 +197,15 @@ class _AppWindowEventFilter(QObject):
 
     def eventFilter(self, obj: Any, event: Any) -> bool:
         etype = event.type()
+        if (etype == getattr(QEvent.Type, "FocusIn", None) and _KB_CONTROLLER is not None
+                and not _KB_CONTROLLER.has_input_method() and callable(getattr(obj, "window", None))):
+            # A user-directed focus change supersedes any pending setupSearch focus.
+            if event.reason() in (Qt.FocusReason.MouseFocusReason, Qt.FocusReason.TabFocusReason,
+                                  Qt.FocusReason.BacktabFocusReason, Qt.FocusReason.ShortcutFocusReason):
+                ctrl = _find_controller_by_browser_id(id(obj.window()))
+                if ctrl is not None:
+                    ctrl._pending_search_focus = False
+            return False
         et_show = getattr(QEvent.Type, "Show", None)
         et_activate = getattr(QEvent.Type, "WindowActivate", None)
         et_close = getattr(QEvent.Type, "Close", None)
@@ -239,21 +248,18 @@ def _on_global_focus_changed(old: Any, new: Any) -> None:
                 new_win = new.window()
             except (AttributeError, RuntimeError):
                 new_win = None
-        old_win = None
-        if old is not None and not is_qt_deleted(old) and callable(getattr(old, "window", None)):
-            try:
-                old_win = old.window()
-            except (AttributeError, RuntimeError):
-                old_win = None
         new_editable = is_editable_widget(new, wa_input_method_enabled=wa_ime) if new is not None else False
         new_bid = id(new_win) if new_win is not None else None
+        ctrl = _find_controller_by_browser_id(new_bid) if new_bid is not None else None
+        initial_search = False
+        if ctrl is not None:
+            initial_search = (not ctrl._first_show_done or ctrl._pending_search_focus) and (
+                is_browser_search_edit_widget(new_win, new)
+            )
+            ctrl._pending_search_focus = False
         for bid in kb.registered_browser_ids():
             if bid == new_bid and new_editable:
-                ctrl = _find_controller_by_browser_id(bid)
-                is_init = is_browser_search_edit_widget(new_win, new) and (
-                    ctrl is not None and not ctrl._first_show_done
-                )
-                kb.set_editable_focus(bid, True, is_initial_setup_search=is_init)
+                kb.set_editable_focus(bid, True, is_initial_setup_search=initial_search)
             else:
                 kb.set_editable_focus(bid, False)
     kb.recompute_all()
@@ -523,6 +529,7 @@ class _BrowserEventFilter(QObject):
             ctrl.delete_coordinator.begin_closing()
             return False
         if et_hide is not None and etype == et_hide:
+            ctrl._pending_search_focus = False
             ctrl.delete_coordinator.on_browser_hidden()
             return False
         if et_deact is not None and etype == et_deact:
@@ -554,6 +561,7 @@ class BrowserToolbarController:
         self._user_visible: Optional[bool] = None
         self._user_toggled_after_show: bool = False
         self._first_show_done: bool = False
+        self._pending_search_focus = False
         self._rebuilding: bool = False
         self._syncing_proxy: bool = False
         self._cleaned_up: bool = False
@@ -957,6 +965,14 @@ class BrowserToolbarController:
     def on_browser_show(self) -> None:
         if self._first_show_done or self._cleaned_up:
             return
+        # Qt remembers pre-show focus on the window but can emit focusChanged
+        # only after Show, once the application activates that window.
+        browser = self._live_browser()
+        if browser is None:
+            return
+        if _KB_CONTROLLER is not None and not _KB_CONTROLLER.has_input_method():
+            focused = browser.focusWidget() if callable(getattr(browser, "focusWidget", None)) else None
+            self._pending_search_focus = is_browser_search_edit_widget(browser, focused)
         self._first_show_done = True
         self.post_restore_reconcile()
 
@@ -1090,8 +1106,6 @@ class BrowserToolbarController:
                     from aqt.qt import QScroller, QScrollerProperties  # type: ignore[import-not-found]
 
                     inner = candidate
-                    if hasattr(inner, "adjustSize"):
-                        inner.adjustSize()
                     inner_h = 0
                     if callable(getattr(inner, "sizeHint", None)):
                         sh = inner.sizeHint()
@@ -1100,8 +1114,10 @@ class BrowserToolbarController:
                         inner_h = effective_toolbar_height_pt(density, size_preset)
 
                     sa = _create_horizontal_scroll_area(tb, inner_h)
-                    if hasattr(sa, "setWidget"):
-                        sa.setWidget(inner)
+                    sa.setWidget(inner)
+                    # Top-level adjustSize() caps width at two thirds of the screen.
+                    # Size only the child, leaving the viewport free to shrink.
+                    inner.resize(inner.sizeHint().width() or content_w, inner_h)
                     if hasattr(sa, "viewport"):
                         try:
                             vp = sa.viewport()
