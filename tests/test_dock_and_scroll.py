@@ -1227,6 +1227,27 @@ class TestStartupVisibility(unittest.TestCase):
                     self.assertFalse(c.toolbar.isVisible())
                     c.cleanup()
 
+    def test_kioku_entry_from_another_browser_after_show_is_not_startup(self):
+        import sys
+        from unittest.mock import patch
+
+        for present in (True, False):
+            with self.subTest(present=present), patch.dict(sys.modules, {"kioku": object()}), \
+                    _make_pr4_fastbar_env(content_width_box={"w": 320}, im_present=present,
+                                          initial_im_visible=present) as env:
+                other, previous = self.attach(env)
+                self.event(env, other, "Show")
+                other.search_edit.textEdited.emit("q")
+                self.assertFalse(previous.toolbar.isVisible())
+                b, c = self.attach(env, delayed=True)
+                self.event(env, b, "Show")
+                env["state_box"].update(top_levels=[other, b], focus_widget=b.search_edit)
+                env["app"].focusChanged.emit(other.search_edit, b.search_edit)
+                self.assertFalse(c.toolbar.isVisible())
+                self.assertTrue(previous.toolbar.isVisible())
+                previous.cleanup()
+                c.cleanup()
+
     def test_kioku_explicit_first_focus_after_show_is_not_automatic(self):
         import sys
         from unittest.mock import patch

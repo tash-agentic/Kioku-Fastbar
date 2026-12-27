@@ -262,6 +262,7 @@ def _on_global_focus_changed(old: Any, new: Any) -> None:
         return
     if not kb.has_input_method() or _is_kioku():
         old_win, new_win = _widget_window(old), _widget_window(new)
+        previous = None
         if old_win is not None and old_win is not new_win:
             previous = _find_controller_by_browser_id(id(old_win))
             if previous is not None:
@@ -269,7 +270,10 @@ def _on_global_focus_changed(old: Any, new: Any) -> None:
         ctrl = _find_controller_by_browser_id(id(new_win))
         for bid in kb.registered_browser_ids():
             if ctrl is not None and bid == id(new_win):
-                ctrl.update_search_focus(new, old if old_win is new_win else None)
+                # A transfer from another Browser into an already shown one
+                # is navigation. Initial activation from the main window is not.
+                from_browser = previous is not None and ctrl._first_show_done
+                ctrl.update_search_focus(new, old if old_win is new_win or from_browser else None)
             else:
                 kb.set_editable_focus(bid, False)
     kb.recompute_all()
