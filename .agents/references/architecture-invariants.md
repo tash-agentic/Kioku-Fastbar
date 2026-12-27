@@ -19,7 +19,7 @@ Deep technical reference for `tash-agentic/Kioku-Fastbar`. Loaded on demand via 
 | `.agents/HANDOFF.md` | Tier-4 ephemeral session state and write-ahead `[?]` queue (`<=120` lines) |
 | `tests/test_repo_invariants.py` | Tier-3 deterministic governance guardrails |
 | `src/__init__.py` | Headless-safe Anki add-on bootstrap guard |
-| `src/manifest.json` | Package identity (`kioku_fastbar`, `Kioku Fastbar`, `3.0.0`, no `conflicts`) |
+| `src/manifest.json` | Package identity (`kioku_fastbar`, `Kioku Fastbar`, matching `version` and `human_version` reflected in Settings and the filename to identify the installed beta, no `conflicts`) |
 | `src/config.json` | Complete 33-action / 5-group `schema_version: 2` Desktop & Mobile defaults |
 | `src/config.md` | User-facing configuration docs, modification notice, and license/host-boundary notes |
 | `src/config.py` | Schema, direct `meta.json` inspection, Rules 0–5 classification, `save_config(...)`, legacy migration, layout resolver |

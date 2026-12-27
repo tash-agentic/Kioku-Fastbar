@@ -936,7 +936,9 @@ class KeyboardAutoHideController:
 
     def __init__(self, tracker: ForegroundWindowTracker) -> None:
         self._tracker = tracker
-        self._entries: dict[int, tuple[Callable[[], Any], Callable[[bool], None]]] = {}
+        self._entries: dict[
+            int, tuple[Callable[[], Any], Callable[[bool], None], Optional[Callable[[Any, Any], bool]]]
+        ] = {}
         self._keyboard_hidden: dict[int, bool] = {}
         self._profile_active: dict[int, tuple[str, bool]] = {}
         self._app_is_foreground: bool = True
@@ -956,9 +958,10 @@ class KeyboardAutoHideController:
         on_effective_change: Callable[[bool], None],
         active_profile: str,
         keyboard_auto_hide: bool,
+        automatic_search: Optional[Callable[[Any, Any], bool]] = None,
     ) -> None:
         bid = id(browser)
-        self._entries[bid] = (_make_weak_ref(browser), on_effective_change)
+        self._entries[bid] = (_make_weak_ref(browser), on_effective_change, automatic_search)
         self._profile_active[bid] = (active_profile, bool(keyboard_auto_hide))
         self._keyboard_hidden.setdefault(bid, False)
 
@@ -1032,7 +1035,11 @@ class KeyboardAutoHideController:
         owner = resolve_keyboard_owner_window(focus_w, modal, active_w, fg_win, self._app_is_foreground)
 
         if self._im_visible is not None:
-            should_hide = bool(self._im_visible) and (owner is browser)
+            automatic_search = entry[2]
+            should_hide = (
+                bool(self._im_visible) and owner is browser
+                and not (automatic_search and automatic_search(focus_w, active_w))
+            )
         else:
             # Editable-focus fallback ONLY when inputMethod() is unavailable (None).
             should_hide = bool(self._editable_focused.get(browser_id, False)) and (owner is browser)

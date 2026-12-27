@@ -3,7 +3,7 @@
 # Kioku Fastbar: an Anki Browser toolbar add-on for Desktop Anki 26.x and Kioku iOS.
 #
 # Modification Notice (2026-12-26):
-#   This is a modified fork ("kioku_fastbar", v3.0.0) of upstream
+#   This is a modified fork ("kioku_fastbar", v3.0.1-beta.1) of upstream
 #   "Fastbar with nightmode support" (46611790, v2.13). Changes include:
 #   - Independent Qt 6 proxy QAction engine (no mutation of native/sibling QActions)
 #   - schema_version: 2 Desktop/Mobile profiles with direct meta.json inspection,
@@ -189,16 +189,21 @@ def _find_controller_by_browser_id(browser_id: int) -> Optional["BrowserToolbarC
     return None
 
 
+def _is_kioku() -> bool:
+    return sys.platform == "ios" or "kioku" in sys.modules
+
+
 class _AppWindowEventFilter(QObject):
     """Lightweight app-level event filter feeding ForegroundWindowTracker (B3)."""
 
     def __init__(self, tracker: ForegroundWindowTracker, parent: Any = None) -> None:
         super().__init__(parent)
         self._tracker = tracker
+        self._kioku = _is_kioku()
 
     def eventFilter(self, obj: Any, event: Any) -> bool:
         etype = event.type()
-        if _KB_CONTROLLER is not None and not _KB_CONTROLLER.has_input_method():
+        if _KB_CONTROLLER is not None and (self._kioku or not _KB_CONTROLLER.has_input_method()):
             focus_in = etype == getattr(QEvent.Type, "FocusIn", None)
             if focus_in and event.reason() not in (
                 Qt.FocusReason.MouseFocusReason, Qt.FocusReason.TabFocusReason,
@@ -255,7 +260,7 @@ def _on_global_focus_changed(old: Any, new: Any) -> None:
     kb = _KB_CONTROLLER
     if kb is None:
         return
-    if not kb.has_input_method():
+    if not kb.has_input_method() or _is_kioku():
         old_win, new_win = _widget_window(old), _widget_window(new)
         if old_win is not None and old_win is not new_win:
             previous = _find_controller_by_browser_id(id(old_win))
@@ -264,7 +269,7 @@ def _on_global_focus_changed(old: Any, new: Any) -> None:
         ctrl = _find_controller_by_browser_id(id(new_win))
         for bid in kb.registered_browser_ids():
             if ctrl is not None and bid == id(new_win):
-                ctrl.update_fallback_focus(new, old if old_win is new_win else None)
+                ctrl.update_search_focus(new, old if old_win is new_win else None)
             else:
                 kb.set_editable_focus(bid, False)
     kb.recompute_all()
@@ -548,11 +553,11 @@ class _BrowserEventFilter(QObject):
             return False
         if et_act is not None and etype == et_act:
             if _KB_CONTROLLER is not None and not ctrl._cleaned_up:
-                if not _KB_CONTROLLER.has_input_method():
+                if not _KB_CONTROLLER.has_input_method() or _is_kioku():
                     app = QApplication.instance()
                     fw = app.focusWidget() if app is not None and callable(getattr(app, "focusWidget", None)) else None
                     if _widget_window(fw) is browser:
-                        ctrl.update_fallback_focus(fw)
+                        ctrl.update_search_focus(fw)
                 _KB_CONTROLLER.recompute_for(ctrl._browser_id)
             return False
         if et_show is not None and etype == et_show:
@@ -686,6 +691,7 @@ class BrowserToolbarController:
         kb.register_browser(
             browser,
             on_effective_change=self._on_keyboard_hidden_changed,
+            automatic_search=self._is_automatic_top_search if _is_kioku() else None,
             active_profile=active_prof,
             keyboard_auto_hide=bool(profile_cfg_init.get("keyboard_auto_hide", False)),
         )
@@ -703,7 +709,7 @@ class BrowserToolbarController:
         self._user_visible = bool(profile_cfg.get("visible_by_default", True))
         self._apply_effective_visibility()
 
-        if not kb.has_input_method():
+        if not kb.has_input_method() or _is_kioku():
             search = getattr(getattr(browser, "form", None), "searchEdit", None)
             line = search.lineEdit() if callable(getattr(search, "lineEdit", None)) else None
             edited = getattr(line or search, "textEdited", None)
@@ -998,16 +1004,33 @@ class BrowserToolbarController:
             _FG_TRACKER.on_destroyed(self._browser_id)
         self.cleanup()
 
-    def update_fallback_focus(self, widget: Any, previous: Any = None) -> None:
+    def _is_automatic_top_search(self, focused: Any, active: Any) -> bool:
+        # Kioku can activate the search field and report the input method
+        # before the first paint. A top bar does not obstruct that field.
+        return (
+            self._setup_search_focus is not False
+            and _CURRENT_CONFIG["profiles"][self._active_profile]["placement"] == "top"
+            # A visible, active Browser can still be waiting for first focus.
+            # Native iOS editor ownership has no active Qt window.
+            and (is_browser_search_edit_widget(self._browser(), focused)
+                 or (focused is None and active is self._browser()))
+        )
+
+    def update_search_focus(self, widget: Any, previous: Any = None) -> None:
         browser = self._browser()
         kb = _KB_CONTROLLER
-        if browser is None or kb is None or kb.has_input_method() or self._cleaned_up:
+        if browser is None or kb is None or self._cleaned_up:
             return
         if (not is_browser_search_edit_widget(browser, widget)
                 or (previous is not None and not is_browser_search_edit_widget(browser, previous))):
             self._setup_search_focus = False
         elif self._setup_search_focus is None:
-            self._setup_search_focus = not self._first_show_done
+            self._setup_search_focus = not self._first_show_done or (
+                _is_kioku() and self._is_automatic_top_search(widget, browser)
+            )
+        if kb.has_input_method():
+            kb.recompute_for(self._browser_id)
+            return
         wa_ime = getattr(getattr(Qt, "WidgetAttribute", None), "WA_InputMethodEnabled", None)
         kb.set_editable_focus(
             self._browser_id, is_editable_widget(widget, wa_input_method_enabled=wa_ime),
@@ -1020,7 +1043,7 @@ class BrowserToolbarController:
         app = QApplication.instance()
         focused = app.focusWidget() if app is not None else None
         if is_browser_search_edit_widget(self._browser(), focused):
-            self.update_fallback_focus(focused)
+            self.update_search_focus(focused)
 
     def on_browser_show(self) -> None:
         if self._first_show_done or self._cleaned_up:
@@ -1030,11 +1053,15 @@ class BrowserToolbarController:
         browser = self._live_browser()
         if browser is None:
             return
-        if _KB_CONTROLLER is not None and not _KB_CONTROLLER.has_input_method():
+        if _KB_CONTROLLER is not None and (not _KB_CONTROLLER.has_input_method() or _is_kioku()):
             focused = browser.focusWidget() if callable(getattr(browser, "focusWidget", None)) else None
-            if self._setup_search_focus is None:
+            # Kioku may assign its first search focus after both Show and
+            # activation. Keep it undecided until focus or user input arrives.
+            if self._setup_search_focus is None and (focused is not None or not _is_kioku()):
                 self._setup_search_focus = is_browser_search_edit_widget(browser, focused)
         self._first_show_done = True
+        if _KB_CONTROLLER is not None:
+            _KB_CONTROLLER.recompute_for(self._browser_id)
         self.post_restore_reconcile()
 
     def on_font_changed(self) -> None:

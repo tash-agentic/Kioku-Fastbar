@@ -12,6 +12,8 @@ Fastbar add-on updated to support nightmode.  I also added a button for reschedu
 
 ## Load-Bearing Invariants (Rule + Why)
 
+- **Kioku on a physical iPhone is the primary target.** Verify the exact beta there before claiming success. Desktop Anki is the secondary compatibility check. A failed phone run overrides simulations and code approvals because the host controls startup, touch and rendering.
+- **Give tash one installable file only** via `python tools/package_addon.py --testing`. Use `Kioku-Fastbar-vX.Y.Z-beta.N.ankiaddon` for tests, increasing N for each changed delivery, and `Kioku-Fastbar-vX.Y.Z.ankiaddon` for stable releases. Match both manifest versions and the in-app version. Keep backups and rebuilds elsewhere so the file stays identifiable on the phone.
 - **Zero committed secrets**: Reference secret env var names in config/scripts—never literal API keys or tokens.
 - **No symlinks under `.agents/`**: Keep real files so Windows checkouts never fail without elevated privileges.
 

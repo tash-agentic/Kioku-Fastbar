@@ -1,4 +1,4 @@
-# Kioku Fastbar v3.0.0 — Configuration Guide
+# Kioku Fastbar v3.0.1-beta.1 — Configuration Guide
 
 > **Modification Notice (2026-12-26):** Kioku Fastbar (`kioku_fastbar`) is a modified fork of upstream *Fastbar with nightmode support* (`46611790`, v2.13). Changes in this release introduce a Qt 6 unified core engine with proxy `QAction`s (zero mutation of shared native actions), `schema_version: 2` Desktop/Mobile profiles, direct `meta.json` protection with revision-checked writes, non-destructive legacy `46611790` migration, native `theme_manager.night_mode` theming, Delete Note lifecycle/focus hardening, full 33-action ribbon with 3-transition View Cycle, touch-friendly `FastbarSettingsDialog`, and bundled license notices. Last modified: **2026-12-26**. Licensed under the **GNU Affero General Public License, version 3 or later** — see bundled `LICENSE__AGPL.txt`.
 
@@ -27,7 +27,7 @@ Available controls in PR 3:
 - **Toolbar Order & Placement**: Explicit `Up` / `Down` buttons for both group anchors and action items (zero touch drag-and-drop). Actions in ordinary groups offer 4 states (`Pinned`, `In <Home Group>`, `In More`, `Hidden`); `group_more` actions offer 3 states (`Pinned`, `In More`, `Hidden`).
 - **Utilities**: `Copy Desktop to Mobile`, `Reset Profile to Defaults`, and `Reload`.
 
-*(Note: Bottom placement and Keyboard Auto-Hide UI controls are intentionally omitted until PR 4 activates those runtime features; persisted values in `meta.json` remain intact.)*
+The Mobile profile defaults to top placement. This beta is designed to keep the top toolbar visible when Kioku focuses search automatically during startup. Tapping or editing search restores normal keyboard auto-hide behavior.
 
 ## Protection Tiers, Replacement & Host Failure Boundaries
 
