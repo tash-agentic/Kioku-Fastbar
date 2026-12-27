@@ -198,15 +198,20 @@ class _AppWindowEventFilter(QObject):
 
     def eventFilter(self, obj: Any, event: Any) -> bool:
         etype = event.type()
-        if (etype == getattr(QEvent.Type, "FocusIn", None) and _KB_CONTROLLER is not None
-                and not _KB_CONTROLLER.has_input_method() and callable(getattr(obj, "window", None))):
-            # A user-directed focus change supersedes any pending setupSearch focus.
-            if event.reason() in (Qt.FocusReason.MouseFocusReason, Qt.FocusReason.TabFocusReason,
-                                  Qt.FocusReason.BacktabFocusReason, Qt.FocusReason.ShortcutFocusReason):
-                ctrl = _find_controller_by_browser_id(id(obj.window()))
-                if ctrl is not None:
-                    ctrl._pending_search_focus = False
-            return False
+        if _KB_CONTROLLER is not None and not _KB_CONTROLLER.has_input_method():
+            focus_in = etype == getattr(QEvent.Type, "FocusIn", None)
+            if focus_in and event.reason() not in (
+                Qt.FocusReason.MouseFocusReason, Qt.FocusReason.TabFocusReason,
+                Qt.FocusReason.BacktabFocusReason, Qt.FocusReason.ShortcutFocusReason,
+            ):
+                return False
+            if focus_in or etype in (getattr(QEvent.Type, "MouseButtonPress", None),
+                                     getattr(QEvent.Type, "TouchBegin", None)):
+                browser = _widget_window(obj)
+                ctrl = _find_controller_by_browser_id(id(browser))
+                if ctrl is not None and is_browser_search_edit_widget(browser, obj):
+                    ctrl.on_search_input()
+                return False
         et_show = getattr(QEvent.Type, "Show", None)
         et_activate = getattr(QEvent.Type, "WindowActivate", None)
         et_close = getattr(QEvent.Type, "Close", None)
@@ -237,30 +242,29 @@ def _on_global_app_state_changed(state: Any) -> None:
             ctrl._on_app_state_changed(state)
 
 
+def _widget_window(widget: Any) -> Any:
+    if widget is None or is_qt_deleted(widget) or not callable(getattr(widget, "window", None)):
+        return None
+    try:
+        return widget.window()
+    except (AttributeError, RuntimeError):
+        return None
+
+
 def _on_global_focus_changed(old: Any, new: Any) -> None:
     kb = _KB_CONTROLLER
     if kb is None:
         return
     if not kb.has_input_method():
-        wa_ime = getattr(getattr(Qt, "WidgetAttribute", None), "WA_InputMethodEnabled", None)
-        new_win = None
-        if new is not None and not is_qt_deleted(new) and callable(getattr(new, "window", None)):
-            try:
-                new_win = new.window()
-            except (AttributeError, RuntimeError):
-                new_win = None
-        new_editable = is_editable_widget(new, wa_input_method_enabled=wa_ime) if new is not None else False
-        new_bid = id(new_win) if new_win is not None else None
-        ctrl = _find_controller_by_browser_id(new_bid) if new_bid is not None else None
-        initial_search = False
-        if ctrl is not None:
-            initial_search = (not ctrl._first_show_done or ctrl._pending_search_focus) and (
-                is_browser_search_edit_widget(new_win, new)
-            )
-            ctrl._pending_search_focus = False
+        old_win, new_win = _widget_window(old), _widget_window(new)
+        if old_win is not None and old_win is not new_win:
+            previous = _find_controller_by_browser_id(id(old_win))
+            if previous is not None:
+                previous._setup_search_focus = False
+        ctrl = _find_controller_by_browser_id(id(new_win))
         for bid in kb.registered_browser_ids():
-            if bid == new_bid and new_editable:
-                kb.set_editable_focus(bid, True, is_initial_setup_search=initial_search)
+            if ctrl is not None and bid == id(new_win):
+                ctrl.update_fallback_focus(new, old if old_win is new_win else None)
             else:
                 kb.set_editable_focus(bid, False)
     kb.recompute_all()
@@ -531,10 +535,11 @@ class _BrowserEventFilter(QObject):
             ctrl.delete_coordinator.begin_closing()
             return False
         if et_hide is not None and etype == et_hide:
-            ctrl._pending_search_focus = False
+            ctrl._setup_search_focus = False
             ctrl.delete_coordinator.on_browser_hidden()
             return False
         if et_deact is not None and etype == et_deact:
+            ctrl._setup_search_focus = False
             ctrl.delete_coordinator.on_window_deactivate(browser)
             if _KB_CONTROLLER is not None and not ctrl._cleaned_up:
                 if not _KB_CONTROLLER.has_input_method():
@@ -546,23 +551,8 @@ class _BrowserEventFilter(QObject):
                 if not _KB_CONTROLLER.has_input_method():
                     app = QApplication.instance()
                     fw = app.focusWidget() if app is not None and callable(getattr(app, "focusWidget", None)) else None
-                    if fw is not None and not is_qt_deleted(fw) and callable(getattr(fw, "window", None)):
-                        try:
-                            fw_win = fw.window()
-                        except (AttributeError, RuntimeError):
-                            fw_win = None
-                        if fw_win is browser:
-                            wa_ime = getattr(getattr(Qt, "WidgetAttribute", None), "WA_InputMethodEnabled", None)
-                            if is_editable_widget(fw, wa_input_method_enabled=wa_ime):
-                                initial_search = (not ctrl._first_show_done or ctrl._pending_search_focus) and (
-                                    is_browser_search_edit_widget(browser, fw)
-                                )
-                                ctrl._pending_search_focus = False
-                                _KB_CONTROLLER.set_editable_focus(
-                                    ctrl._browser_id,
-                                    True,
-                                    is_initial_setup_search=initial_search,
-                                )
+                    if _widget_window(fw) is browser:
+                        ctrl.update_fallback_focus(fw)
                 _KB_CONTROLLER.recompute_for(ctrl._browser_id)
             return False
         if et_show is not None and etype == et_show:
@@ -591,7 +581,10 @@ class BrowserToolbarController:
         self._user_visible: Optional[bool] = None
         self._user_toggled_after_show: bool = False
         self._first_show_done: bool = False
-        self._pending_search_focus = False
+        # None until setup assigns focus. False ends the exemption for this Browser.
+        self._setup_search_focus: Optional[bool] = None
+        self._restore_wrapper: Any = None
+        self._previous_restore: Any = None
         self._rebuilding: bool = False
         self._syncing_proxy: bool = False
         self._cleaned_up: bool = False
@@ -709,6 +702,19 @@ class BrowserToolbarController:
         profile_cfg = _CURRENT_CONFIG["profiles"][self._active_profile]
         self._user_visible = bool(profile_cfg.get("visible_by_default", True))
         self._apply_effective_visibility()
+
+        if not kb.has_input_method():
+            search = getattr(getattr(browser, "form", None), "searchEdit", None)
+            line = search.lineEdit() if callable(getattr(search, "lineEdit", None)) else None
+            edited = getattr(line or search, "textEdited", None)
+            if edited is not None:
+                edited.connect(self.on_search_input)
+                self._app_connections.append((edited, self.on_search_input))
+        if callable(getattr(tb, "toggleViewAction", None)):
+            triggered = tb.toggleViewAction().triggered
+            triggered.connect(self._on_toolbar_toggle)
+            self._app_connections.append((triggered, self._on_toolbar_toggle))
+        self._observe_restore(browser)
 
         # Guarded zero-delay post-restore reconciliation
         self_ref = weakref.ref(self)
@@ -992,6 +998,30 @@ class BrowserToolbarController:
             _FG_TRACKER.on_destroyed(self._browser_id)
         self.cleanup()
 
+    def update_fallback_focus(self, widget: Any, previous: Any = None) -> None:
+        browser = self._browser()
+        kb = _KB_CONTROLLER
+        if browser is None or kb is None or kb.has_input_method() or self._cleaned_up:
+            return
+        if (not is_browser_search_edit_widget(browser, widget)
+                or (previous is not None and not is_browser_search_edit_widget(browser, previous))):
+            self._setup_search_focus = False
+        elif self._setup_search_focus is None:
+            self._setup_search_focus = not self._first_show_done
+        wa_ime = getattr(getattr(Qt, "WidgetAttribute", None), "WA_InputMethodEnabled", None)
+        kb.set_editable_focus(
+            self._browser_id, is_editable_widget(widget, wa_input_method_enabled=wa_ime),
+            is_initial_setup_search=self._setup_search_focus,
+        )
+
+    def on_search_input(self, *_args: Any) -> None:
+        # A tap or text edit need not produce another focusChanged.
+        self._setup_search_focus = False
+        app = QApplication.instance()
+        focused = app.focusWidget() if app is not None else None
+        if is_browser_search_edit_widget(self._browser(), focused):
+            self.update_fallback_focus(focused)
+
     def on_browser_show(self) -> None:
         if self._first_show_done or self._cleaned_up:
             return
@@ -1002,7 +1032,8 @@ class BrowserToolbarController:
             return
         if _KB_CONTROLLER is not None and not _KB_CONTROLLER.has_input_method():
             focused = browser.focusWidget() if callable(getattr(browser, "focusWidget", None)) else None
-            self._pending_search_focus = is_browser_search_edit_widget(browser, focused)
+            if self._setup_search_focus is None:
+                self._setup_search_focus = is_browser_search_edit_widget(browser, focused)
         self._first_show_done = True
         self.post_restore_reconcile()
 
@@ -1033,6 +1064,34 @@ class BrowserToolbarController:
         env = detect_environment(available_width=width)
         return resolve_profile(_CURRENT_CONFIG.get("profile_mode", "auto"), env)
 
+    def _observe_restore(self, browser: Any) -> None:
+        # A late restoreState can override the dock and visibility after both
+        # startup callbacks. Observe completion, never infer restoration from Hide.
+        restore = getattr(browser, "restoreState", None)
+        if not callable(restore):
+            return
+        self._previous_restore = vars(browser).get("restoreState")
+        ref = weakref.ref(self)
+
+        def restore_state(*args: Any, **kwargs: Any) -> Any:
+            result = restore(*args, **kwargs)
+            ctrl = ref()
+            if result and ctrl is not None and ctrl._first_show_done:
+                live = ctrl._live_browser()
+                if live is not None:
+                    ctrl._restore_dock_and_visibility(live)
+            return result
+
+        browser.restoreState = restore_state
+        self._restore_wrapper = restore_state
+
+    def _restore_dock_and_visibility(self, browser: Any) -> None:
+        profile_cfg = _CURRENT_CONFIG["profiles"][self._active_profile]
+        self._apply_dock_area(browser, str(profile_cfg.get("placement", "top")))
+        if not self._user_toggled_after_show:
+            self._user_visible = bool(profile_cfg.get("visible_by_default", True))
+        self._apply_effective_visibility()
+
     def post_restore_reconcile(self) -> None:
         browser = self._browser()
         if browser is None or self.toolbar is None or is_qt_deleted(self.toolbar) or self._cleaned_up:
@@ -1041,13 +1100,7 @@ class BrowserToolbarController:
         # Re-attempt safe-area hookup now that browser.windowHandle() exists after show().
         self._connect_safe_area_signals(browser)
         self.rebuild(force=False)
-        profile_cfg = _CURRENT_CONFIG["profiles"][self._active_profile]
-        redocked = self._apply_dock_area(browser, str(profile_cfg.get("placement", "top")))
-        if not self._user_toggled_after_show:
-            self._user_visible = bool(profile_cfg.get("visible_by_default", True))
-            self._apply_effective_visibility()
-        elif redocked and self._user_visible is not None:
-            self._apply_effective_visibility()
+        self._restore_dock_and_visibility(browser)
         self._apply_safe_area_padding()
         self._apply_conditional_scroll(browser)
         self.view_cycle.reconcile(browser)
@@ -1056,9 +1109,11 @@ class BrowserToolbarController:
     def toggle_visibility(self) -> None:
         if self.toolbar is None or self._cleaned_up:
             return
+        self._on_toolbar_toggle(self._user_visible is False)
+
+    def _on_toolbar_toggle(self, visible: bool) -> None:
         self._user_toggled_after_show = True
-        current_user_vis = True if self._user_visible is None else bool(self._user_visible)
-        self._user_visible = not current_user_vis
+        self._user_visible = visible
         self._apply_effective_visibility()
 
     def _disconnect_native_signals(self) -> None:
@@ -1379,6 +1434,13 @@ class BrowserToolbarController:
         self.delete_coordinator.begin_closing()
         browser = self._browser()
         self.delete_coordinator.restore_close_with_callback_wrapper(browser)
+        if (browser is not None and self._restore_wrapper is not None
+                and vars(browser).get("restoreState") is self._restore_wrapper):
+            if self._previous_restore is None:
+                del browser.restoreState
+            else:
+                browser.restoreState = self._previous_restore
+        self._restore_wrapper = self._previous_restore = None
         _ATTACHED_CONTROLLERS.pop(id(self), None)
         _prune_attached_controllers()
         if _KB_CONTROLLER is not None:
