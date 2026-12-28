@@ -1818,5 +1818,339 @@ class TestPR13AuditRegressions(unittest.TestCase):
             ctrl.cleanup()
 
 
+class TestQtFeedback(unittest.TestCase):
+    """Use Anki's Qt runtime when available. All windows and data belong to this test."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        import os
+        if not importlib.util.find_spec("aqt") or not importlib.util.find_spec("PyQt6"):
+            raise unittest.SkipTest("requires Desktop Anki with PyQt6")
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt6.QtCore import QEvent, QPoint, QPointF, QTimer, Qt
+        from PyQt6.QtGui import QIcon, QInputDevice, QMouseEvent, QPointingDevice
+        from PyQt6.QtTest import QTest
+        from PyQt6.QtWidgets import QApplication, QMainWindow, QScroller
+        from src.fastbar import BrowserToolbarController
+
+        cls.app = QApplication.instance() or QApplication([])
+        cls.T, cls.Qt, cls.Test, cls.Timer = QEvent.Type, Qt, QTest, QTimer
+        cls.Window, cls.Controller, cls.Scroller = QMainWindow, BrowserToolbarController, QScroller
+        cls.Point, cls.PointF, cls.Mouse, cls.Icon = QPoint, QPointF, QMouseEvent, QIcon
+        cls.mouse = QPointingDevice.primaryPointingDevice()
+        cls.finger = QPointingDevice("finger", 12345, QInputDevice.DeviceType.TouchScreen,
+                                     QPointingDevice.PointerType.Finger, QInputDevice.Capability.Position, 1, 0)
+
+    def setUp(self):
+        from unittest.mock import patch
+        from src.config import ACTION_SPECS, default_config
+
+        self.night = True
+        self.hits = []
+        config = default_config()
+        config["profile_mode"] = "mobile"
+        changes = patch.multiple(
+            "src.fastbar", _CURRENT_CONFIG=config,
+            _is_night_mode=lambda: self.night, _make_qta_icon=lambda *args: self.Icon(),
+            compute_presence_map=lambda *a, **k: dict.fromkeys(ACTION_SPECS, True),
+        )
+        changes.start()
+        self.addCleanup(changes.stop)
+        self.w, self.c = self.make_browser()
+
+    def make_browser(self):
+        w = self.Window()
+        w.resize(1200, 250)
+        c = self.Controller(w)
+        c.trigger_action = self.hits.append
+
+        def enable_groups():
+            for action, _ in c._dropdowns.values():
+                action.setEnabled(True)
+
+        c.refresh_all_dropdowns = enable_groups
+        c.refresh_all_states = enable_groups
+        c.attach()
+        w.show()
+        self.app.processEvents()
+        c.refresh_all_states()
+        self.addCleanup(w.close)
+        self.addCleanup(c.cleanup)
+        return w, c
+
+    def buttons(self, c=None):
+        c = c or self.c
+        t = c._inner_toolbar or c.toolbar
+        return [t.widgetForAction(a) for a in t.actions()]
+
+    def color(self, b, bottom=False):
+        img = b.parentWidget().grab(b.geometry()).toImage()
+        return img.pixelColor(img.width() // 2, img.height()-1).name() if bottom else img.pixelColor(5, 6).name()
+
+    def send(self, b, kind, dx=0, mouse=False, held=False):
+        left, none = self.Qt.MouseButton.LeftButton, self.Qt.MouseButton.NoButton
+        p = b.rect().center() + self.Point(dx, 0)
+        move = kind == self.T.MouseMove
+        buttons = none if kind == self.T.MouseButtonRelease or (move and not held) else left
+        ev = self.Mouse(kind, self.PointF(p), self.PointF(b.mapToGlobal(p)), none if move else left,
+                        buttons, self.Qt.KeyboardModifier.NoModifier, self.mouse if mouse else self.finger)
+        self.app.sendEvent(b, ev)
+
+    def press(self, b):
+        b.setAttribute(self.Qt.WidgetAttribute.WA_UnderMouse, True)
+        self.send(b, self.T.MouseButtonPress)
+
+    def test_press_checked_pointer_and_stale_hover(self):
+        for self.night, rest, press, hover in [(True, "#272828", "#4a4d50", "#383a3c"),
+                                               (False, "#f5f5f5", "#ffffff", "#e4e4e4")]:
+            self.c.rebuild(force=True)
+            self.app.processEvents()
+            b = self.buttons()[1]
+            action = b.defaultAction()
+            action.setCheckable(True)
+            size = b.sizeHint()
+            self.hits.clear()
+            for checked in (True, False):
+                self.press(b)
+                self.assertEqual(self.color(b), press)
+                self.send(b, self.T.MouseButtonRelease)
+                self.assertEqual(self.color(b), rest)
+                self.assertEqual(b.isChecked(), checked)
+                self.assertEqual(self.color(b, True) != rest, checked)
+                self.assertEqual(b.sizeHint(), size)
+                self.send(b, self.T.MouseMove, 1)
+                self.assertEqual(self.color(b), rest)
+                self.send(b, self.T.MouseMove, 2, mouse=True)
+                self.assertEqual(self.color(b), hover)
+            self.assertEqual(self.hits, ["toggle_suspend"] * 2)
+            self.app.sendEvent(b, self.event(self.T.Leave))
+            self.assertEqual(self.color(b), rest)
+
+    def event(self, kind):
+        from PyQt6.QtCore import QEvent
+        return QEvent(kind)
+
+    def test_menu_cancellation_and_dismissal(self):
+        buttons = self.buttons()
+        self.assertEqual(len(buttons), 8)
+        opened = []
+        for b in buttons:
+            menu = b.defaultAction().menu()
+            if menu:
+                def shown(b=b, menu=menu):
+                    opened.append(b)
+                    self.Timer.singleShot(0, menu.close)
+                menu.aboutToShow.connect(shown)
+                self.press(b)
+                self.send(b, self.T.MouseButtonRelease, 100)
+                self.assertEqual(opened, [])
+                self.press(b)
+                self.send(b, self.T.MouseButtonRelease)
+                self.assertEqual(opened, [b])
+                opened.clear()
+                self.assertEqual([self.color(x) for x in buttons], ["#272828"] * 8)
+                # Native fitting pointer opens immediately. Dismiss without releasing.
+                self.send(b, self.T.MouseButtonPress, mouse=True)
+                self.assertEqual(opened, [b])
+                opened.clear()
+                self.assertFalse(b.isDown())
+        self.assertFalse(self.hits)
+
+    def test_held_drag_never_opens_or_dispatches(self):
+        self.w.resize(280, 250)
+        self.app.processEvents()
+        area = self.c._scroll_area
+        self.assertIsNotNone(area)
+        self.c.refresh_all_states()
+        scroll = self.Scroller.scroller(area.viewport())
+        shown = []
+        for b in self.buttons()[1:3]:
+            bar = area.horizontalScrollBar()
+            bar.setValue(0)
+            menu = b.defaultAction().menu()
+            if menu:
+                def fail_open():
+                    shown.append(True)
+                    self.Timer.singleShot(0, menu.close)
+                menu.aboutToShow.connect(fail_open)
+            self.press(b)
+            self.Test.qWait(350)
+            for dx in (-30, -55, -80):
+                self.send(b, self.T.MouseMove, dx, held=True)
+                self.Test.qWait(40)
+            self.assertGreater(bar.value(), 0)
+            self.assertFalse(b.isDown())
+            self.send(b, self.T.MouseMove, 0, held=True)
+            self.send(b, self.T.MouseButtonRelease)
+            scroll.stop()
+            self.assertFalse(shown)
+            self.assertFalse(self.hits)
+        bar.setValue(0)
+        b = self.buttons()[1]
+        self.press(b)
+        self.send(b, self.T.MouseButtonRelease)
+        self.assertEqual(self.hits, ["toggle_suspend"])
+
+
+    def test_interruptions_and_drag_back_cannot_rearm_a_cancelled_press(self):
+        b = self.buttons()[1]
+        for reason in ("drag", "outside", "disable", "hidden", "deactivate", "ungrab", "cancel", "app"):
+            with self.subTest(reason=reason):
+                self.press(b)
+                if reason == "outside":
+                    self.send(b, self.T.MouseButtonRelease, 120)
+                elif reason == "drag":
+                    self.send(b, self.T.MouseMove, 65, held=True)
+                elif reason == "disable":
+                    b.defaultAction().setEnabled(False)
+                    self.press(b)
+                    self.send(b, self.T.MouseButtonRelease)
+                    b.defaultAction().setEnabled(True)
+                elif reason == "hidden":
+                    self.c.toggle_visibility()
+                    self.assertFalse(self.c.toolbar.isVisible())
+                    self.c.toggle_visibility()
+                elif reason == "app":
+                    self.c._on_app_state_changed(self.Qt.ApplicationState.ApplicationInactive)
+                    self.c._on_app_state_changed(self.Qt.ApplicationState.ApplicationActive)
+                elif reason == "deactivate":
+                    self.app.sendEvent(self.w, self.event(self.T.WindowDeactivate))
+                else:
+                    self.app.sendEvent(b, self.event(self.T.UngrabMouse if reason == "ungrab" else self.T.TouchCancel))
+                self.send(b, self.T.MouseMove, 1, held=True)
+                self.assertFalse(b.isDown())
+                self.send(b, self.T.MouseButtonRelease)
+                self.assertEqual(self.hits, [])
+                self.press(b)
+                self.send(b, self.T.MouseButtonRelease)
+                self.assertEqual(self.hits, ["toggle_suspend"])
+                self.hits.clear()
+
+    def test_menu_choice_and_keyboard(self):
+        b = self.buttons()[2]
+        m = b.defaultAction().menu()
+        shown = []
+
+        def choose():
+            shown.append(True)
+            self.Timer.singleShot(0, lambda: self.Test.mouseClick(
+                m, self.Qt.MouseButton.LeftButton, pos=m.actionGeometry(m.actions()[0]).center()))
+        m.aboutToShow.connect(choose)
+        self.press(b)
+        self.send(b, self.T.MouseButtonRelease)
+        self.assertEqual(shown, [True])
+        self.assertEqual(self.hits, ["flag_1"])
+        self.assertFalse(b.isDown())
+        self.assertFalse(m.isVisible())
+        self.Test.keyClick(self.buttons()[6], self.Qt.Key.Key_Space)
+        self.assertEqual(self.hits, ["flag_1", "view_cycle"])
+
+    def test_replacement_and_isolation(self):
+        other, c2 = self.make_browser()
+        self.w.activateWindow()
+        self.app.processEvents()
+        second = self.buttons(c2)[1]
+        self.press(second)
+        for width in (280, 1200):
+            b = self.buttons()[1]
+            self.press(b)
+            self.w.resize(width, 250)
+            self.assertFalse(b.isDown())
+            self.assertTrue(second.isDown())
+            self.app.processEvents()
+            self.assertEqual(self.c._scroll_mode, width == 280)
+        self.send(second, self.T.MouseButtonRelease)
+        self.assertEqual(self.hits, ["toggle_suspend"])
+        self.c.cleanup()
+        self.press(second)
+        self.send(second, self.T.MouseButtonRelease)
+        self.assertEqual(self.hits, ["toggle_suspend"] * 2)
+
+    def test_replace_with_popup_and_ignore_obsolete_hide(self):
+        for width in (280, 1200):
+            self.c.refresh_all_states()
+            old = self.c._feedback
+            b = self.buttons()[2]
+            menu = b.defaultAction().menu()
+            observed = []
+            def resize():
+                observed.append(menu.isVisible())
+                self.w.resize(width, 250)
+                observed.append(menu.isVisible())
+            menu.aboutToShow.connect(lambda: self.Timer.singleShot(0, resize))
+            self.press(b)
+            self.send(b, self.T.MouseButtonRelease)
+            self.assertEqual(observed, [True, False])
+            self.assertFalse(b.isDown())
+            self.app.processEvents()
+            self.assertEqual(self.c._scroll_mode, width == 280)
+            new = self.buttons()[1]
+            self.press(new)
+            old._hide(b)
+            self.assertTrue(new.isDown())
+            self.send(new, self.T.MouseButtonRelease)
+        self.assertEqual(self.hits, ["toggle_suspend"] * 2)
+
+    def test_flick_stop_and_next_tap(self):
+        self.w.resize(220, 250)
+        self.app.processEvents()
+        area = self.c._scroll_area
+        scroller = self.Scroller.scroller(area.viewport())
+        bar = area.horizontalScrollBar()
+        b = self.buttons()[1]
+        for delay in (16, 45):
+            bar.setValue(0)
+            self.press(b)
+            for dx in (-22, -42, -62):
+                self.send(b, self.T.MouseMove, dx, held=True)
+                self.Test.qWait(delay)
+            self.send(b, self.T.MouseButtonRelease, -62)
+            self.assertEqual(scroller.state(), self.Scroller.State.Scrolling)
+            self.assertGreater(bar.value(), 0)
+            self.press(b)
+            self.send(b, self.T.MouseButtonRelease)
+            self.assertFalse(self.hits)
+            self.assertFalse(b.isDown())
+            bar.setValue(0)
+            self.press(b)
+            self.send(b, self.T.MouseButtonRelease)
+            self.assertEqual(self.hits, ["toggle_suspend"])
+            self.hits.clear()
+
+    def test_app_deactivation_closes_only_active_menu(self):
+        b = self.buttons()[2]
+        menu = b.defaultAction().menu()
+        observed = []
+
+        def interrupt():
+            self.app.sendEvent(self.w, self.event(self.T.WindowDeactivate))
+            observed.append(menu.isVisible())
+            self.c._on_app_state_changed(self.Qt.ApplicationState.ApplicationInactive)
+            observed.append(menu.isVisible())
+            menu.close()
+        menu.aboutToShow.connect(lambda: self.Timer.singleShot(0, interrupt))
+        self.press(b)
+        self.send(b, self.T.MouseButtonRelease)
+        self.assertEqual(observed, [True, False])
+        self.assertFalse(self.hits)
+        self.assertFalse(b.isDown())
+        self.assertEqual(self.color(b), "#272828")
+
+    def test_window_cancel_and_repeated_press(self):
+        from PyQt6.QtGui import QTouchEvent
+
+        b = self.buttons()[6]
+        self.press(b)
+        self.app.sendEvent(self.w.windowHandle(), QTouchEvent(self.T.TouchCancel, self.finger))
+        self.assertFalse(b.isDown())
+        self.send(b, self.T.MouseButtonRelease)
+        self.assertFalse(self.hits)
+        for event in (self.T.MouseButtonPress, self.T.MouseButtonDblClick):
+            self.send(b, event)
+            self.send(b, self.T.MouseButtonRelease)
+        self.assertEqual(self.hits, ["view_cycle", "view_cycle"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -258,6 +258,38 @@ class TestRegistryAndMobileBudget(unittest.TestCase):
         self.assertTrue(any(isinstance(s, ButtonSlot) and s.action_id == "fastbar_settings" for s in slots))
 
 
+class TestToolbarPointerEvents(unittest.TestCase):
+    def test_only_unsynthesized_mouse_and_touchpad_events_are_pointer_events(self) -> None:
+        from src.toolbar import is_pointer_event
+
+        devices = ("Mouse", "TouchPad", "TouchScreen", "Stylus", "Unknown", None)
+        sources = (
+            None,
+            "MouseEventNotSynthesized",
+            "MouseEventSynthesizedByQt",
+            "MouseEventSynthesizedBySystem",
+            "MouseEventSynthesizedByApplication",
+            "Unknown",
+        )
+        expected_pointer_cases = {
+            ("Mouse", None),
+            ("Mouse", "MouseEventNotSynthesized"),
+            ("TouchPad", None),
+            ("TouchPad", "MouseEventNotSynthesized"),
+        }
+        for device in devices:
+            for source in sources:
+                with self.subTest(device=device, source=source):
+                    event = types.SimpleNamespace()
+                    if device is not None:
+                        device_type = types.SimpleNamespace(name=device)
+                        event.deviceType = lambda: device_type
+                    if source is not None:
+                        event_source = types.SimpleNamespace(name=source)
+                        event.source = lambda: event_source
+                    self.assertIs(is_pointer_event(event), (device, source) in expected_pointer_cases)
+
+
 class TestFlagsPreviewAndViewCycleB4(unittest.TestCase):
     def test_flag_precedence_and_stale_current_card_disablement(self) -> None:
         b = _FakeBrowser(n_sel=1)

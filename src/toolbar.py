@@ -93,6 +93,15 @@ def theme_colors(night_mode: bool) -> dict[str, str]:
     }
 
 
+def is_pointer_event(event: Any) -> bool:
+    """PyQt6 preserves the input device on mouse events synthesized from touch."""
+    device = getattr(event, "deviceType", None)
+    if not device or getattr(device(), "name", None) not in ("Mouse", "TouchPad"):
+        return False
+    source = getattr(event, "source", None)
+    return source is None or getattr(source(), "name", None) == "MouseEventNotSynthesized"
+
+
 def build_toolbar_qss(
     *,
     night_mode: bool,
@@ -102,6 +111,8 @@ def build_toolbar_qss(
 ) -> str:
     """Build valid Qt 6 QSS with zero ``!important`` declarations."""
     c = theme_colors(night_mode)
+    press = "#4a4d50" if night_mode else "#ffffff"
+    cue = "#82bdff" if night_mode else "#155dac"
     pad_x = SHORT_LABELS_MAX_PAD_X_PT if density == "short_labels" else 6
     pad_y = 2 if density == "short_labels" else (6 if density == "compact" else 3)
     spacing = SHORT_LABELS_SPACING_PT if density == "short_labels" else 0
@@ -137,11 +148,20 @@ def build_toolbar_qss(
         f" image: none;"
         f" width: 0px;"
         f"}}"
-        f" QToolBar#KiokuFastbar QToolButton:hover {{"
-        f" background-color: {c['hover_bg']};"
-        f"}}"
         f" QToolBar#KiokuFastbar QToolButton:checked {{"
         f" background-color: {c['checked_bg']};"
+        f"}}"
+        # Take the underline out of existing padding so checking Susp never resizes it.
+        f" QToolBar#KiokuFastbar QToolButton[fastbarSuspend=true]:checked {{"
+        f" background-color: transparent; border-bottom: 2px solid {cue};"
+        f" padding-bottom: {pad_y - 2}px;"
+        f"}}"
+        f" QToolBar#KiokuFastbar QToolButton[fastbarPointer=true]:enabled:hover:!checked:!pressed,"
+        f" QToolBar#KiokuFastbar QToolButton[fastbarPointer=true][fastbarSuspend=true]:enabled:hover:!pressed {{"
+        f" background-color: {c['hover_bg']};"
+        f"}}"
+        f" QToolBar#KiokuFastbar QToolButton:enabled:pressed {{"
+        f" background-color: {press};"
         f"}}"
         f" {dim_rule}"
     )
@@ -197,6 +217,7 @@ class OwnedToolbarItems:
     proxy_actions: list[Any] = field(default_factory=list)
     group_actions: list[Any] = field(default_factory=list)
     menus: list[Any] = field(default_factory=list)
+    buttons: list[tuple[Any, Any]] = field(default_factory=list)
     connections: list[tuple[Any, Any]] = field(default_factory=list)
 
 
@@ -213,6 +234,7 @@ def dispose_toolbar_items(
         except Exception:
             pass
     owned_items.connections.clear()
+    owned_items.buttons.clear()
 
     toolbar_alive = toolbar is not None and not is_deleted(toolbar)
 
@@ -340,6 +362,10 @@ def populate_toolbar_slots(
             act = _make_proxy(slot.action_id, in_menu=False)
             toolbar.addAction(act)
             btn = toolbar.widgetForAction(act) if hasattr(toolbar, "widgetForAction") else None
+            if btn is not None and owned_items is not None:
+                owned_items.buttons.append((btn, None))
+                if slot.action_id == "toggle_suspend" and hasattr(btn, "setProperty"):
+                    btn.setProperty("fastbarSuspend", True)
             if btn is not None and no_focus_setter is not None:
                 no_focus_setter(btn)
         elif isinstance(slot, GroupDropdownSlot):
@@ -367,6 +393,8 @@ def populate_toolbar_slots(
             toolbar.addAction(group_act)
             btn = toolbar.widgetForAction(group_act) if hasattr(toolbar, "widgetForAction") else None
             if btn is not None:
+                if owned_items is not None:
+                    owned_items.buttons.append((btn, menu))
                 if instant_popup_setter is not None:
                     instant_popup_setter(btn)
                 if no_focus_setter is not None:

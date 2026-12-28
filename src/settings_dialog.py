@@ -42,7 +42,7 @@ from .config import (
     set_profile_option,
 )
 
-ADDON_VERSION = "3.0.1-beta.1"
+ADDON_VERSION = "3.0.1-beta.2"
 
 # PR 4: Bottom placement and Keyboard Auto-Hide UI controls enabled.
 SHOW_PR4_CONTROLS: bool = True

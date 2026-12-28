@@ -3,7 +3,7 @@
 # Kioku Fastbar: an Anki Browser toolbar add-on for Desktop Anki 26.x and Kioku iOS.
 #
 # Modification Notice (2026-12-26):
-#   This is a modified fork ("kioku_fastbar", v3.0.1-beta.1) of upstream
+#   This is a modified fork ("kioku_fastbar", v3.0.1-beta.2) of upstream
 #   "Fastbar with nightmode support" (46611790, v2.13). Changes include:
 #   - Independent Qt 6 proxy QAction engine (no mutation of native/sibling QActions)
 #   - schema_version: 2 Desktop/Mobile profiles with direct meta.json inspection,
@@ -103,6 +103,7 @@ from .toolbar import (
     effective_toolbar_height_pt,
     is_browser_search_edit_widget,
     is_editable_widget,
+    is_pointer_event,
     measure_toolbar_content_width,
     populate_toolbar_slots,
     query_safe_area_margins,
@@ -203,6 +204,17 @@ class _AppWindowEventFilter(QObject):
 
     def eventFilter(self, obj: Any, event: Any) -> bool:
         etype = event.type()
+        if etype == getattr(QEvent.Type, "TouchCancel", None):
+            # A toolbar button handles synthesized mouse input. The cancellation
+            # itself may be delivered to the containing viewport or QWindow.
+            for ref in list(_ATTACHED_CONTROLLERS.values()):
+                ctrl = ref()
+                if ctrl is None or ctrl._feedback is None:
+                    continue
+                browser = ctrl._live_browser()
+                if browser is not None and (obj is browser.windowHandle() or _widget_window(obj) is browser):
+                    ctrl._feedback.cancel()
+            return False
         if _KB_CONTROLLER is not None and (self._kioku or not _KB_CONTROLLER.has_input_method()):
             focus_in = etype == getattr(QEvent.Type, "FocusIn", None)
             if focus_in and event.reason() not in (
@@ -519,6 +531,145 @@ def _create_horizontal_scroll_area(parent_tb: Any, preferred_height: int) -> Any
     return sa
 
 
+class _ButtonFeedback(QObject):
+    """One active contact and popup per installed toolbar, never the sizing copy."""
+
+    def __init__(self, items: OwnedToolbarItems, scroller: Any) -> None:
+        super().__init__()
+        self.buttons = dict(items.buttons)
+        self.scroller = scroller
+        self.pointer = self.pressed = self.popup = None
+        self.deferred = False
+        self.drag_cancels = False
+        self.origin = None
+        for button, menu in items.buttons:
+            button.setMouseTracking(True)
+            button.installEventFilter(self)
+            # A quick press and release can otherwise coalesce into a single idle paint.
+            if menu is None:
+                button.pressed.connect(button.repaint)
+                items.connections.append((button.pressed, button.repaint))
+            else:
+                show = lambda b=button: self._show(b)
+                hide = lambda b=button: self._hide(b)
+                for signal, slot in ((menu.aboutToShow, show), (menu.aboutToHide, hide)):
+                    signal.connect(slot)
+                    items.connections.append((signal, slot))
+        if scroller is not None:
+            scroller.stateChanged.connect(self._scroll)
+            items.connections.append((scroller.stateChanged, self._scroll))
+
+    def _scroll(self, state: Any) -> None:
+        if state.name in ("Dragging", "Scrolling"):
+            self.cancel()
+
+    def _pointer(self, button: Any = None) -> None:
+        if self.pointer is button:
+            return
+        previous, self.pointer = self.pointer, button
+        for target in (previous, button):
+            if target is not None and not is_qt_deleted(target):
+                target.setProperty("fastbarPointer", target is button)
+                # Qt caches property selectors. Only repolish on a change of input owner.
+                target.style().unpolish(target)
+                target.style().polish(target)
+                target.update()
+
+    def _show(self, button: Any) -> None:
+        if button in self.buttons:
+            self.popup = button
+            self.pressed = None
+            button.repaint()
+
+    def _hide(self, button: Any) -> None:
+        if self.popup is button:
+            self.popup = None
+            if not is_qt_deleted(button):
+                button.setDown(False)
+
+    def cancel(self) -> None:
+        button, self.pressed = self.pressed, None
+        if button is not None and not is_qt_deleted(button):
+            button.setDown(False)
+        self._pointer()
+        if self.popup is not None:
+            menu = self.buttons[self.popup]
+            self._hide(self.popup)
+            if not is_qt_deleted(menu):
+                menu.close()
+
+    def dispose(self) -> None:
+        self.cancel()
+        for button in self.buttons:
+            if not is_qt_deleted(button):
+                button.removeEventFilter(self)
+        self.buttons.clear()
+
+    def eventFilter(self, button: Any, event: Any) -> bool:
+        kind = event.type()
+        t = QEvent.Type
+        if kind == t.Leave:
+            if self.pointer is button:
+                self._pointer()
+        elif kind in (t.Hide, t.Close, t.TouchCancel, t.UngrabMouse, t.EnabledChange):
+            if kind == t.EnabledChange and button.isEnabled():
+                return False
+            if button is self.pressed or (button is self.popup and kind != t.UngrabMouse):
+                self.cancel()
+            elif self.pointer is button:
+                self._pointer()
+        elif kind == t.TouchBegin:
+            self._pointer()
+        elif kind in (t.MouseButtonPress, t.MouseButtonDblClick):
+            if event.button() != Qt.MouseButton.LeftButton or not button.isEnabled():
+                return False
+            if self.pressed is not None or self.popup is not None:
+                self.cancel()
+            pointer = is_pointer_event(event)
+            self._pointer(button if pointer else None)
+            self.pressed = button
+            self.origin = event.position()
+            # InstantPopup runs a nested event loop on press, before a drag can
+            # be recognized. Leave keyboard and fitting mouse popups native.
+            self.drag_cancels = not pointer or self.scroller is not None
+            self.deferred = self.buttons[button] is not None and self.drag_cancels
+            if self.deferred:
+                button.setDown(True)
+                button.repaint()
+                return True
+        elif kind == t.MouseMove:
+            if not event.buttons():
+                if self.pressed is not None:
+                    self.cancel()
+                self._pointer(button if is_pointer_event(event) else None)
+            elif event.buttons() & Qt.MouseButton.LeftButton:
+                # QAbstractButton can re-arm on re-entry even after setDown(False).
+                # A cancelled contact cannot become a second press.
+                if self.pressed is not button:
+                    return True
+                if self._dragged(event):
+                    self.cancel()
+                    return True
+                return self.deferred
+        elif kind == t.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+            if self.pressed is button:
+                self.pressed = None
+                if self._dragged(event):
+                    button.setDown(False)
+                    return self.deferred
+                if self.deferred:
+                    button.setDown(False)
+                    if button.isEnabled() and button.rect().contains(event.position().toPoint()):
+                        button.showMenu()
+                    return True
+        return False
+
+    def _dragged(self, event: Any) -> bool:
+        return self.drag_cancels and (event.position() - self.origin).manhattanLength() >= max(
+            1, QApplication.startDragDistance()
+        )
+
+
 class _BrowserEventFilter(QObject):
     def __init__(self, controller: "BrowserToolbarController", browser: Any) -> None:
         super().__init__(browser)
@@ -539,6 +690,10 @@ class _BrowserEventFilter(QObject):
         et_resize = getattr(QEvent.Type, "Resize", None)
         et_font = getattr(QEvent.Type, "FontChange", None)
         et_app_font = getattr(QEvent.Type, "ApplicationFontChange", None)
+        feedback = ctrl._feedback
+        if feedback is not None and (etype in (et_close, et_hide)
+                                     or (etype == et_deact and feedback.popup is None)):
+            feedback.cancel()
         if et_close is not None and etype == et_close:
             # Synchronously cancel pending Delete requests before Anki ignores Close.
             ctrl.delete_coordinator.begin_closing()
@@ -606,6 +761,7 @@ class BrowserToolbarController:
         self._dropdowns: dict[str, tuple[Any, tuple[str, ...]]] = {}
         self._proxy_enabled: dict[str, bool] = {}
         self._owned_items: OwnedToolbarItems = OwnedToolbarItems()
+        self._feedback: Optional[_ButtonFeedback] = None
         self._items_owner_toolbar: Optional[Any] = None
         self._native_connections: list[tuple[Any, Any]] = []
         self._app_connections: list[tuple[Any, Any]] = []
@@ -755,6 +911,8 @@ class BrowserToolbarController:
             self._selection_connected = True
 
     def _on_app_state_changed(self, state: Any) -> None:
+        if self._feedback is not None and state != Qt.ApplicationState.ApplicationActive:
+            self._feedback.cancel()
         self.delete_coordinator.on_app_state_changed(state)
 
     def _on_focus_changed(self, old: Any, new: Any) -> None:
@@ -871,6 +1029,9 @@ class BrowserToolbarController:
         return 0
 
     def _dispose_toolbar_items(self) -> None:
+        if self._feedback is not None:
+            self._feedback.dispose()
+            self._feedback = None
         owner_tb = self._items_owner_toolbar if self._items_owner_toolbar is not None else self.toolbar
         dispose_toolbar_items(owner_tb, self._owned_items, is_deleted=is_qt_deleted)
         self._items_owner_toolbar = None
@@ -1196,6 +1357,7 @@ class BrowserToolbarController:
             left, _top, right, _bottom = query_safe_area_margins(browser)
             raw_w = self._current_browser_width(browser)
             usable_w = usable_viewport_width(raw_w, left, right)
+            scroller = None
 
             if usable_w > 0 and hasattr(tb, "sizeHint"):
                 # Measure on an unattached toolbar so QMainWindow is never inflated to full content width.
@@ -1245,6 +1407,10 @@ class BrowserToolbarController:
                                 QScrollerProperties.OvershootPolicy.OvershootAlwaysOff,
                             )
                             props.setScrollMetric(QScrollerProperties.ScrollMetric.DragStartDistance, 0.004)
+                            # Deliver presses immediately. The state observer cancels
+                            # the button if the viewport takes over, even after a hold.
+                            props.setScrollMetric(QScrollerProperties.ScrollMetric.MousePressEventDelay, 0.0)
+                            props.setScrollMetric(QScrollerProperties.ScrollMetric.MaximumClickThroughVelocity, 0.0)
                             scroller.setScrollerProperties(props)
                         except Exception as exc:
                             logger.debug("Kioku Fastbar: QScroller setup skipped: %s", exc)
@@ -1300,6 +1466,9 @@ class BrowserToolbarController:
                 }
                 self._scroll_mode = False
 
+            items = self._owned_items
+            if items.buttons and hasattr(items.buttons[0][0], "pressed"):
+                self._feedback = _ButtonFeedback(items, scroller)
             self._connect_native_signals(browser)
 
             kb_auto = bool(profile_cfg.get("keyboard_auto_hide", False))
