@@ -2213,15 +2213,26 @@ class TestQtFeedback(unittest.TestCase):
                 self.assertEqual(self.hits, ["toggle_suspend"])
 
     def test_hidden_drag_origin_loses_window_release_but_not_next_tap(self):
+        self.check_hidden_origin(disabled=False)
+
+    def test_hidden_disabled_origin_also_ends_the_viewport_gesture(self):
+        self.check_hidden_origin(disabled=True)
+
+    def check_hidden_origin(self, *, disabled):
         self.w.resize(240, 250)
         self.app.processEvents()
         area = self.c._scroll_area
         scroller = self.Scroller.scroller(area.viewport())
         button = self.buttons()[1]
+        if disabled:
+            button.defaultAction().setEnabled(False)
+            self.assertFalse(button.isEnabled())
         window = self.w.windowHandle()
         left = self.Qt.MouseButton.LeftButton
         origin = button.mapTo(self.w, button.rect().center())
         self.Test.mousePress(window, left, pos=origin)
+        if disabled:
+            self.assertFalse(button.isDown())
         for dx in (-20, -30, -40):
             self.Test.mouseMove(window, origin + self.Point(dx, 0))
             self.Test.qWait(25)
@@ -2236,6 +2247,8 @@ class TestQtFeedback(unittest.TestCase):
         self.app.processEvents()
         self.Test.mouseRelease(window, left, pos=origin + self.Point(-40, 0))
         button.show()
+        if disabled:
+            button.defaultAction().setEnabled(True)
         self.app.processEvents()
         self.assertFalse(self.hits)
         self.assertTrue(button.visibleRegion().contains(button.rect().center()))

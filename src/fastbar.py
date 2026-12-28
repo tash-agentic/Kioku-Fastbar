@@ -649,15 +649,18 @@ class _ButtonFeedback(QObject):
         elif kind == t.TouchBegin:
             self._pointer()
         elif kind in (t.MouseButtonPress, t.MouseButtonDblClick):
-            if event.button() != Qt.MouseButton.LeftButton or not button.isEnabled():
+            if event.button() != Qt.MouseButton.LeftButton:
+                return False
+            # Disabled buttons can still be the starting surface for scrolling.
+            if self.scroller is not None and self.scroller.state().name == "Pressed":
+                self.scroll_origin = button
+            if not button.isEnabled():
                 return False
             if self.pressed is not None or self.popup is not None:
                 self.cancel()
             pointer = is_pointer_event(event)
             self._pointer(button if pointer else None)
             self.pressed = button
-            if self.scroller is not None and self.scroller.state().name == "Pressed":
-                self.scroll_origin = button
             self.origin = event.position()
             # InstantPopup runs a nested event loop on press, before a drag can
             # be recognized. Leave keyboard and fitting mouse popups native.
