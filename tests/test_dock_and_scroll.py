@@ -2107,6 +2107,8 @@ class TestQtFeedback(unittest.TestCase):
                 self.Test.qWait(delay)
             self.send(b, self.T.MouseButtonRelease, -62)
             self.assertEqual(scroller.state(), self.Scroller.State.Scrolling)
+            self.app.sendEvent(b, self.event(self.T.UngrabMouse))
+            self.assertEqual(scroller.state(), self.Scroller.State.Scrolling)
             self.assertGreater(bar.value(), 0)
             self.press(b)
             self.send(b, self.T.MouseButtonRelease)
@@ -2160,7 +2162,7 @@ class TestQtFeedback(unittest.TestCase):
         scroller = self.Scroller.scroller(area.viewport())
         bar = area.horizontalScrollBar()
         b = self.buttons()[1]
-        for reason in ("cancel", "app", "hidden", "window", "replace"):
+        for reason in ("cancel", "app", "hidden", "window", "ungrab", "viewport", "replace"):
             with self.subTest(reason=reason):
                 scroller.stop()
                 bar.setValue(0)
@@ -2181,6 +2183,9 @@ class TestQtFeedback(unittest.TestCase):
                     self.assertFalse(self.c._scroll_mode)
                     self.assertEqual(scroller.state(), self.Scroller.State.Inactive)
                     b = self.buttons()[1]
+                elif reason in ("ungrab", "viewport"):
+                    target = b if reason == "ungrab" else area.viewport()
+                    self.app.sendEvent(target, self.event(self.T.UngrabMouse))
                 elif reason == "cancel":
                     self.app.sendEvent(self.w.windowHandle(), QTouchEvent(self.T.TouchCancel, self.finger))
                 elif reason == "app":
@@ -2201,6 +2206,40 @@ class TestQtFeedback(unittest.TestCase):
                 self.press(b)
                 self.send(b, self.T.MouseButtonRelease)
                 self.assertEqual(self.hits, ["toggle_suspend"])
+
+    def test_popup_cancellation_only_reaches_current_menu(self):
+        from PyQt6.QtGui import QTouchEvent
+
+        other, _ = self.make_browser()
+        self.w.activateWindow()
+        self.app.processEvents()
+        previous = self.buttons()[2].defaultAction().menu()
+        for use_handle in (False, True):
+            self.c.refresh_all_states()
+            owner = self.buttons()[3]
+            menu = owner.defaultAction().menu()
+            observed = []
+
+            def cancel():
+                self.app.sendEvent(other.windowHandle(), QTouchEvent(self.T.TouchCancel, self.finger))
+                self.app.sendEvent(owner, self.event(self.T.UngrabMouse))
+                self.app.sendEvent(previous, QTouchEvent(self.T.TouchCancel, self.finger))
+                observed.append(menu.isVisible())
+                target = menu.windowHandle() if use_handle else menu
+                self.app.sendEvent(target, QTouchEvent(self.T.TouchCancel, self.finger))
+                observed.append(menu.isVisible())
+                menu.close()
+
+            def shown():
+                self.Timer.singleShot(0, cancel)
+
+            menu.aboutToShow.connect(shown)
+            self.press(owner)
+            self.send(owner, self.T.MouseButtonRelease)
+            menu.aboutToShow.disconnect(shown)
+            self.assertEqual(observed, [True, False])
+            self.assertEqual(self.hits, [])
+            self.assertFalse(owner.isDown())
 
 
 if __name__ == "__main__":

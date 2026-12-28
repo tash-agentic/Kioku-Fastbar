@@ -206,14 +206,17 @@ class _AppWindowEventFilter(QObject):
         etype = event.type()
         if etype == getattr(QEvent.Type, "TouchCancel", None):
             # A toolbar button handles synthesized mouse input. The cancellation
-            # itself may be delivered to the containing viewport or QWindow.
+            # itself can target the Browser, the active menu or either QWindow.
+            window = _widget_window(obj)
             for ref in list(_ATTACHED_CONTROLLERS.values()):
                 ctrl = ref()
                 if ctrl is None or ctrl._feedback is None:
                     continue
-                browser = ctrl._live_browser()
-                if browser is not None and (obj is browser.windowHandle() or _widget_window(obj) is browser):
-                    ctrl._feedback.interrupt()
+                feedback = ctrl._feedback
+                for owner in (ctrl._live_browser(), feedback.buttons.get(feedback.popup)):
+                    if not is_qt_deleted(owner) and (window is owner or obj is owner.windowHandle()):
+                        feedback.interrupt()
+                        break
             return False
         if _KB_CONTROLLER is not None and (self._kioku or not _KB_CONTROLLER.has_input_method()):
             focus_in = etype == getattr(QEvent.Type, "FocusIn", None)
@@ -619,6 +622,12 @@ class _ButtonFeedback(QObject):
     def eventFilter(self, button: Any, event: Any) -> bool:
         kind = event.type()
         t = QEvent.Type
+        if kind == t.UngrabMouse and self.popup is None and self.scroller is not None:
+            # Takeover clears pressed, but capture can subsequently be lost
+            # before release. A completed flick has no remaining contact.
+            if self.scroller.state().name in ("Pressed", "Dragging"):
+                self.interrupt()
+                return False
         if button is self.viewport:
             if kind in (t.Hide, t.Close):
                 self.interrupt()
