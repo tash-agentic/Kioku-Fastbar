@@ -213,7 +213,7 @@ class _AppWindowEventFilter(QObject):
                     continue
                 browser = ctrl._live_browser()
                 if browser is not None and (obj is browser.windowHandle() or _widget_window(obj) is browser):
-                    ctrl._feedback.cancel()
+                    ctrl._feedback.interrupt()
             return False
         if _KB_CONTROLLER is not None and (self._kioku or not _KB_CONTROLLER.has_input_method()):
             focus_in = etype == getattr(QEvent.Type, "FocusIn", None)
@@ -538,6 +538,7 @@ class _ButtonFeedback(QObject):
         super().__init__()
         self.buttons = dict(items.buttons)
         self.scroller = scroller
+        self.viewport = scroller.target() if scroller is not None else None
         self.pointer = self.pressed = self.popup = None
         self.deferred = False
         self.drag_cancels = False
@@ -556,6 +557,7 @@ class _ButtonFeedback(QObject):
                     signal.connect(slot)
                     items.connections.append((signal, slot))
         if scroller is not None:
+            self.viewport.installEventFilter(self)
             scroller.stateChanged.connect(self._scroll)
             items.connections.append((scroller.stateChanged, self._scroll))
 
@@ -598,8 +600,17 @@ class _ButtonFeedback(QObject):
             if not is_qt_deleted(menu):
                 menu.close()
 
-    def dispose(self) -> None:
+    def interrupt(self) -> None:
+        # Unlike drag takeover, interruption can lose the release that ends
+        # QScroller's gesture. Don't let it consume the next independent tap.
         self.cancel()
+        if self.scroller is not None and not is_qt_deleted(self.scroller):
+            self.scroller.stop()
+
+    def dispose(self) -> None:
+        self.interrupt()
+        if self.viewport is not None and not is_qt_deleted(self.viewport):
+            self.viewport.removeEventFilter(self)
         for button in self.buttons:
             if not is_qt_deleted(button):
                 button.removeEventFilter(self)
@@ -608,6 +619,10 @@ class _ButtonFeedback(QObject):
     def eventFilter(self, button: Any, event: Any) -> bool:
         kind = event.type()
         t = QEvent.Type
+        if button is self.viewport:
+            if kind in (t.Hide, t.Close):
+                self.interrupt()
+            return False
         if kind == t.Leave:
             if self.pointer is button:
                 self._pointer()
@@ -693,7 +708,7 @@ class _BrowserEventFilter(QObject):
         feedback = ctrl._feedback
         if feedback is not None and (etype in (et_close, et_hide)
                                      or (etype == et_deact and feedback.popup is None)):
-            feedback.cancel()
+            feedback.interrupt()
         if et_close is not None and etype == et_close:
             # Synchronously cancel pending Delete requests before Anki ignores Close.
             ctrl.delete_coordinator.begin_closing()
@@ -912,7 +927,7 @@ class BrowserToolbarController:
 
     def _on_app_state_changed(self, state: Any) -> None:
         if self._feedback is not None and state != Qt.ApplicationState.ApplicationActive:
-            self._feedback.cancel()
+            self._feedback.interrupt()
         self.delete_coordinator.on_app_state_changed(state)
 
     def _on_focus_changed(self, old: Any, new: Any) -> None:

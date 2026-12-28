@@ -2151,6 +2151,57 @@ class TestQtFeedback(unittest.TestCase):
             self.send(b, self.T.MouseButtonRelease)
         self.assertEqual(self.hits, ["view_cycle", "view_cycle"])
 
+    def test_interrupted_scroll_does_not_consume_the_next_tap(self):
+        from PyQt6.QtGui import QTouchEvent
+
+        self.w.resize(240, 250)
+        self.app.processEvents()
+        area = self.c._scroll_area
+        scroller = self.Scroller.scroller(area.viewport())
+        bar = area.horizontalScrollBar()
+        b = self.buttons()[1]
+        for reason in ("cancel", "app", "hidden", "window", "replace"):
+            with self.subTest(reason=reason):
+                scroller.stop()
+                bar.setValue(0)
+                self.hits.clear()
+                origin_button = self.buttons()[2] if reason == "replace" else b
+                origin = origin_button.mapToGlobal(origin_button.rect().center())
+                self.press(origin_button)
+                for dx in (-20, -30, -40):
+                    # The child itself moves under the finger as scrolling starts.
+                    point = origin_button.mapFromGlobal(origin + self.Point(dx, 0))
+                    delta = point.x() - origin_button.rect().center().x()
+                    self.send(origin_button, self.T.MouseMove, delta, held=True)
+                    self.Test.qWait(25)
+                self.assertEqual(scroller.state(), self.Scroller.State.Dragging)
+                self.assertGreater(bar.value(), 0)
+                if reason == "replace":
+                    self.w.resize(1200, 250)
+                    self.assertFalse(self.c._scroll_mode)
+                    self.assertEqual(scroller.state(), self.Scroller.State.Inactive)
+                    b = self.buttons()[1]
+                elif reason == "cancel":
+                    self.app.sendEvent(self.w.windowHandle(), QTouchEvent(self.T.TouchCancel, self.finger))
+                elif reason == "app":
+                    self.c._on_app_state_changed(self.Qt.ApplicationState.ApplicationInactive)
+                    self.c._on_app_state_changed(self.Qt.ApplicationState.ApplicationActive)
+                elif reason == "hidden":
+                    self.c.toggle_visibility()
+                    self.c.toggle_visibility()
+                else:
+                    self.app.sendEvent(self.w, self.event(self.T.WindowDeactivate))
+                    self.app.sendEvent(self.w, self.event(self.T.WindowActivate))
+                self.app.processEvents()
+                self.assertFalse(b.isDown())
+                self.assertFalse(self.hits)
+                if reason != "replace":
+                    self.assertEqual(scroller.state(), self.Scroller.State.Inactive)
+                self.assertTrue(b.visibleRegion().contains(b.rect().center()))
+                self.press(b)
+                self.send(b, self.T.MouseButtonRelease)
+                self.assertEqual(self.hits, ["toggle_suspend"])
+
 
 if __name__ == "__main__":
     unittest.main()
