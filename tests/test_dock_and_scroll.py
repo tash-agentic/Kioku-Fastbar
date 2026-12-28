@@ -610,6 +610,7 @@ def _make_pr4_fastbar_env(
             super().__init__(parent)
             self.title = title
             self.obj_name = ""
+            self.toggle = type("Toggle", (), {"triggered": _Sig()})()
             self.movable = True
             self.floatable = True
             self._floating = False
@@ -625,6 +626,9 @@ def _make_pr4_fastbar_env(
 
         def setObjectName(self, n: str) -> None:
             self.obj_name = n
+
+        def toggleViewAction(self):
+            return self.toggle
 
         def setMovable(self, v: bool) -> None:
             self.movable = bool(v)
@@ -876,6 +880,9 @@ def _make_pr4_fastbar_env(
         )
         aqt_qt_mod.QEvent = types.SimpleNamespace(  # type: ignore[attr-defined]
             Type=types.SimpleNamespace(
+                FocusIn=8,
+                MouseButtonPress=9,
+                TouchBegin=10,
                 Close=1,
                 Hide=2,
                 WindowDeactivate=3,
@@ -912,7 +919,10 @@ def _make_pr4_fastbar_env(
             ToolBarArea=types.SimpleNamespace(TopToolBarArea=TOP_AREA, BottomToolBarArea=BOTTOM_AREA),
             ToolButtonStyle=types.SimpleNamespace(ToolButtonIconOnly=0, ToolButtonTextUnderIcon=3),
             FocusPolicy=types.SimpleNamespace(NoFocus=0),
-            FocusReason=types.SimpleNamespace(OtherFocusReason=7),
+            FocusReason=types.SimpleNamespace(
+                MouseFocusReason=0, TabFocusReason=1, BacktabFocusReason=2,
+                ShortcutFocusReason=5, OtherFocusReason=7,
+            ),
             ApplicationState=types.SimpleNamespace(ApplicationActive=ACTIVE, ApplicationInactive=INACTIVE),
             ScrollBarPolicy=types.SimpleNamespace(ScrollBarAlwaysOff=1),
             WidgetAttribute=types.SimpleNamespace(WA_InputMethodEnabled=WA_IME),
@@ -1069,6 +1079,315 @@ class _PR4Browser:
 
     def toolBarArea(self, tb: Any) -> Any:
         return self.toolbar_areas.get(tb)
+
+
+class TestStartupVisibility(unittest.TestCase):
+    def attach(self, env, *, visible=True, auto_hide=True, delayed=False):
+        fb = env["fastbar"]
+        b = _PR4Browser()
+        search = b.search_edit
+        search.window = lambda: b
+        search.textEdited = _Sig()
+        b.focusWidget = lambda: env["state_box"]["focus_widget"]
+        env["state_box"].update(top_levels=[b], active_window=b, focus_widget=None if delayed else search)
+        fb._CURRENT_CONFIG["profiles"]["mobile"].update(
+            keyboard_auto_hide=auto_hide, visible_by_default=visible,
+        )
+        fb._on_browser_will_show(b)
+        return b, fb._CONTROLLERS[b]
+
+    def event(self, env, obj, name, reason=None):
+        ev = type("Event", (), {
+            "type": lambda _: getattr(env["QEvent"].Type, name),
+            "reason": lambda _: reason,
+        })()
+        filters = obj.event_filters if isinstance(obj, _PR4Browser) else env["app"].installed_filters
+        self.assertFalse(filters[0].eventFilter(obj, ev))
+
+    def test_uninterrupted_setup_focus_in_either_order_before_or_after_show(self):
+        for order in ("AF", "FA", "FF", "AA"):
+            for show_at in (0, 1, 2):
+                with self.subTest(order=order, show_at=show_at), _make_pr4_fastbar_env(
+                    content_width_box={"w": 958}, im_present=False,
+                ) as env:
+                    b, c = self.attach(env)
+                    for step in order[:show_at] + "S" + order[show_at:] + "AF":
+                        if step == "F":
+                            env["app"].focusChanged.emit(None, b.search_edit)
+                        elif step == "S":
+                            self.event(env, b, "Show")
+                            for cb in env["timers"]:
+                                cb()
+                        else:
+                            self.event(env, b, "WindowActivate")
+                        self.assertTrue(c.toolbar.isVisible(), step)
+                    self.assertIsNotNone(c._inner_toolbar)
+                    self.event(env, b, "WindowDeactivate")
+                    self.event(env, b, "WindowActivate")
+                    self.assertFalse(c.toolbar.isVisible())
+                    c.cleanup()
+
+    def test_intent_in_already_focused_search_survives_show_and_activation(self):
+        for name in ("MouseButtonPress", "TouchBegin", "textEdited", "TabFocusReason",
+                     "BacktabFocusReason", "MouseFocusReason", "ShortcutFocusReason"):
+            with self.subTest(name=name), _make_pr4_fastbar_env(
+                content_width_box={"w": 320}, im_present=False,
+            ) as env:
+                b, c = self.attach(env)
+                env["app"].focusChanged.emit(None, b.search_edit)
+                self.assertTrue(c.toolbar.isVisible())
+                if name == "textEdited":
+                    b.search_edit.textEdited.emit("q")
+                elif name.endswith("Reason"):
+                    self.event(env, b.search_edit, "FocusIn", getattr(env["Qt"].FocusReason, name))
+                else:
+                    self.event(env, b.search_edit, name)
+                self.assertFalse(c.toolbar.isVisible())
+                self.event(env, b, "Show")
+                self.event(env, b, "WindowActivate")
+                self.assertFalse(c.toolbar.isVisible())
+                c.cleanup()
+                self.assertFalse(b.search_edit.textEdited.slots)
+
+    def test_focus_leaves_browser_and_returns_to_search(self):
+        with _make_pr4_fastbar_env(content_width_box={"w": 320}, im_present=False) as env:
+            b, c = self.attach(env)
+            self.event(env, b, "Show")
+            other = _PR4Browser()
+            other.search_edit.window = lambda: other
+            env["app"].focusChanged.emit(None, b.search_edit)
+            env["state_box"].update(active_window=other, focus_widget=other.search_edit)
+            env["app"].focusChanged.emit(b.search_edit, other.search_edit)
+            self.assertTrue(c.toolbar.isVisible())
+            env["state_box"].update(active_window=b, focus_widget=b.search_edit)
+            env["app"].focusChanged.emit(other.search_edit, b.search_edit)
+            self.assertFalse(c.toolbar.isVisible())
+            c.cleanup()
+
+    def test_kioku_top_bar_is_ready_during_automatic_search_then_tracks_real_input(self):
+        import sys
+        from unittest.mock import patch
+
+        for width, intent in ((320, "TouchBegin"), (958, "textEdited"), (320, "TabFocusReason")):
+            with self.subTest(width=width, intent=intent), patch.dict(sys.modules, {"kioku": object()}), \
+                    _make_pr4_fastbar_env(content_width_box={"w": width}, initial_im_visible=True) as env:
+                b, c = self.attach(env)
+                self.event(env, b, "Show")
+                env["app"].focusChanged.emit(None, b.search_edit)
+                self.event(env, b, "WindowActivate")
+                for cb in env["timers"]:
+                    cb()
+                self.assertTrue(c.toolbar.isVisible())
+                self.assertEqual(c._scroll_mode, width > b.width())
+                self.assertEqual(b.toolBarArea(c.toolbar), env["Qt"].ToolBarArea.TopToolBarArea)
+                c.toggle_visibility()
+                env["im"].set_visible(True)
+                self.assertFalse(c.toolbar.isVisible())
+                c.toggle_visibility()
+                self.assertTrue(c.toolbar.isVisible())
+                if intent == "textEdited":
+                    b.search_edit.textEdited.emit("q")
+                elif intent == "TabFocusReason":
+                    self.event(env, b.search_edit, "FocusIn", env["Qt"].FocusReason.TabFocusReason)
+                else:
+                    self.event(env, b.search_edit, intent)
+                self.assertFalse(c.toolbar.isVisible())
+                env["im"].set_visible(False)
+                self.assertTrue(c.toolbar.isVisible())
+                env["im"].set_visible(True)
+                self.assertFalse(c.toolbar.isVisible())
+                c.cleanup()
+                self.assertFalse(b.search_edit.textEdited.slots)
+
+    def test_kioku_first_search_focus_after_show_without_remembered_widget(self):
+        import sys
+        from unittest.mock import patch
+
+        for early_activation in (True, False):
+            for im in (None, True, False):
+                with self.subTest(early_activation=early_activation, im=im), patch.dict(
+                    sys.modules, {"kioku": object()},
+                ), _make_pr4_fastbar_env(
+                    content_width_box={"w": 958}, im_present=im is not None, initial_im_visible=bool(im),
+                ) as env:
+                    b, c = self.attach(env, delayed=True)
+                    self.event(env, b, "Show")
+                    if early_activation:
+                        self.event(env, b, "WindowActivate")
+                    self.assertTrue(c.toolbar.isVisible())
+                    env["state_box"]["focus_widget"] = b.search_edit
+                    self.event(env, b.search_edit, "FocusIn", env["Qt"].FocusReason.OtherFocusReason)
+                    env["app"].focusChanged.emit(None, b.search_edit)
+                    if not early_activation:
+                        self.event(env, b, "WindowActivate")
+                    if im is False:
+                        env["im"].set_visible(True)
+                    self.assertTrue(c.toolbar.isVisible())
+                    b.search_edit.textEdited.emit("q")
+                    self.assertFalse(c.toolbar.isVisible())
+                    c.cleanup()
+
+    def test_kioku_entry_from_another_browser_after_show_is_not_startup(self):
+        import sys
+        from unittest.mock import patch
+
+        for present in (True, False):
+            with self.subTest(present=present), patch.dict(sys.modules, {"kioku": object()}), \
+                    _make_pr4_fastbar_env(content_width_box={"w": 320}, im_present=present,
+                                          initial_im_visible=present) as env:
+                other, previous = self.attach(env)
+                self.event(env, other, "Show")
+                other.search_edit.textEdited.emit("q")
+                self.assertFalse(previous.toolbar.isVisible())
+                b, c = self.attach(env, delayed=True)
+                self.event(env, b, "Show")
+                env["state_box"].update(top_levels=[other, b], focus_widget=b.search_edit)
+                env["app"].focusChanged.emit(other.search_edit, b.search_edit)
+                self.assertFalse(c.toolbar.isVisible())
+                self.assertTrue(previous.toolbar.isVisible())
+                previous.cleanup()
+                c.cleanup()
+
+    def test_kioku_explicit_first_focus_after_show_is_not_automatic(self):
+        import sys
+        from unittest.mock import patch
+
+        for reason in ("TouchBegin", "TabFocusReason", "WindowDeactivate"):
+            with self.subTest(reason=reason), patch.dict(sys.modules, {"kioku": object()}), \
+                    _make_pr4_fastbar_env(content_width_box={"w": 320}, initial_im_visible=True) as env:
+                b, c = self.attach(env, delayed=True)
+                self.event(env, b, "Show")
+                if reason == "WindowDeactivate":
+                    self.event(env, b, reason)
+                elif reason == "TouchBegin":
+                    self.event(env, b.search_edit, reason)
+                else:
+                    self.event(env, b.search_edit, "FocusIn", env["Qt"].FocusReason.TabFocusReason)
+                env["state_box"]["focus_widget"] = b.search_edit
+                env["app"].focusChanged.emit(None, b.search_edit)
+                self.assertFalse(c.toolbar.isVisible())
+                c.cleanup()
+
+    def test_kioku_respects_bottom_placement_and_autohide_off(self):
+        import sys
+        from unittest.mock import patch
+
+        for auto_hide in (True, False):
+            with self.subTest(auto_hide=auto_hide), patch.dict(sys.modules, {"kioku": object()}), \
+                    _make_pr4_fastbar_env(content_width_box={"w": 320}, initial_im_visible=True) as env:
+                env["fastbar"]._CURRENT_CONFIG["profiles"]["mobile"]["placement"] = "bottom"
+                b, c = self.attach(env, auto_hide=auto_hide)
+                self.event(env, b, "Show")
+                env["app"].focusChanged.emit(None, b.search_edit)
+                self.assertEqual(c.toolbar.isVisible(), not auto_hide)
+                c.cleanup()
+
+    def test_kioku_native_editor_without_initial_qt_focus_or_active_window(self):
+        import sys
+        from unittest.mock import patch
+
+        with patch.dict(sys.modules, {"kioku": object()}), _make_pr4_fastbar_env(
+            content_width_box={"w": 320}, initial_im_visible=True,
+        ) as env:
+            b, c = self.attach(env, delayed=True)
+            env["state_box"]["active_window"] = None
+            self.event(env, b, "Show")
+            self.assertFalse(c.toolbar.isVisible())
+            c.cleanup()
+
+    def test_kioku_startup_exception_ends_on_native_editor_handoff(self):
+        import sys
+        from unittest.mock import patch
+
+        with patch.dict(sys.modules, {"kioku": object()}), _make_pr4_fastbar_env(
+            content_width_box={"w": 320},
+        ) as env:
+            b, c = self.attach(env)
+            self.event(env, b, "Show")
+            env["im"].set_visible(True)
+            self.assertTrue(c.toolbar.isVisible())
+            env["state_box"].update(focus_widget=None, active_window=None)
+            env["app"].focusChanged.emit(b.search_edit, None)
+            self.assertFalse(c.toolbar.isVisible())
+            env["state_box"].update(focus_widget=b.search_edit, active_window=b)
+            env["app"].focusChanged.emit(None, b.search_edit)
+            self.assertFalse(c.toolbar.isVisible())
+            env["im"].set_visible(False)
+            self.assertTrue(c.toolbar.isVisible())
+            c.cleanup()
+
+    def test_true_input_method_and_disabled_auto_hide_take_precedence(self):
+        for im, auto in ((True, True), (False, False)):
+            with self.subTest(im=im), _make_pr4_fastbar_env(
+                content_width_box={"w": 320}, im_present=im,
+            ) as env:
+                b, c = self.attach(env, auto_hide=auto)
+                self.event(env, b, "Show")
+                env["app"].focusChanged.emit(None, b.search_edit)
+                self.event(env, b.search_edit, "MouseButtonPress")
+                self.event(env, b, "WindowActivate")
+                self.assertTrue(c.toolbar.isVisible())
+                if im:
+                    env["im"].set_visible(True)
+                    self.assertFalse(c.toolbar.isVisible())
+                    env["im"].set_visible(False)
+                    self.assertTrue(c.toolbar.isVisible())
+                c.cleanup()
+
+    def test_native_toggle_survives_restore_and_cleanup_preserves_later_wrapper(self):
+        with _make_pr4_fastbar_env(content_width_box={"w": 320}) as env:
+            b = _PR4Browser()
+            b.restoreState = lambda ok: ok
+            env["state_box"].update(top_levels=[b], active_window=b)
+            fb = env["fastbar"]
+            fb._on_browser_will_show(b)
+            c = fb._CONTROLLERS[b]
+            c.on_browser_show()
+            triggered = c.toolbar.toggleViewAction().triggered
+            triggered.emit(False)
+            c.toolbar.setVisible(True)
+            self.assertFalse(b.restoreState(False))
+            self.assertTrue(c.toolbar.isVisible())
+            self.assertTrue(b.restoreState(True))
+            self.assertFalse(c.toolbar.isVisible())
+            wrapped = b.restoreState
+            later = lambda state: wrapped(state)
+            b.restoreState = later
+            c.cleanup()
+            self.assertIs(b.restoreState, later)
+            self.assertFalse(triggered.slots)
+            c.toolbar.setVisible(True)
+            for cb in env["timers"]:
+                cb()
+            self.assertTrue(b.restoreState(True))
+            self.assertTrue(c.toolbar.isVisible())
+
+    def test_late_restore_respects_profile_manual_toggle_and_keyboard(self):
+        for visible in (True, False):
+            with self.subTest(visible=visible), _make_pr4_fastbar_env(content_width_box={"w": 320}) as env:
+                b = _PR4Browser()
+                def restore(shown, *, version):
+                    self.assertEqual(version, 9)
+                    c.toolbar.setVisible(shown)
+                    return True
+                b.restoreState = restore
+                env["state_box"].update(top_levels=[b], active_window=b)
+                fb = env["fastbar"]
+                fb._CURRENT_CONFIG["profiles"]["mobile"]["visible_by_default"] = visible
+                fb._on_browser_will_show(b)
+                c = fb._CONTROLLERS[b]
+                c.on_browser_show()
+                for cb in env["timers"]:
+                    cb()
+                for expected in (visible, not visible, visible):
+                    self.assertTrue(b.restoreState(not expected, version=9))
+                    self.assertEqual(c.toolbar.isVisible(), expected)
+                    c.toggle_visibility()
+                env["im"].set_visible(True)
+                b.restoreState(True, version=9)
+                self.assertFalse(c.toolbar.isVisible())
+                c.cleanup()
+                self.assertIs(b.restoreState, restore)
 
 
 class TestPR13AuditRegressions(unittest.TestCase):

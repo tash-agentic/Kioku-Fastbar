@@ -936,13 +936,14 @@ class KeyboardAutoHideController:
 
     def __init__(self, tracker: ForegroundWindowTracker) -> None:
         self._tracker = tracker
-        self._entries: dict[int, tuple[Callable[[], Any], Callable[[bool], None]]] = {}
+        self._entries: dict[
+            int, tuple[Callable[[], Any], Callable[[bool], None], Optional[Callable[[Any, Any], bool]]]
+        ] = {}
         self._keyboard_hidden: dict[int, bool] = {}
         self._profile_active: dict[int, tuple[str, bool]] = {}
         self._app_is_foreground: bool = True
         self._im_visible: Optional[bool] = False  # None means inputMethod() unavailable -> editable fallback
         self._editable_focused: dict[int, bool] = {}
-        self._initial_focus_ignored: set[int] = set()
         self._state_getter: Optional[Callable[[], tuple[Any, Any, Any]]] = None
         self._tracker.add_listener(self.recompute_all)
 
@@ -957,9 +958,10 @@ class KeyboardAutoHideController:
         on_effective_change: Callable[[bool], None],
         active_profile: str,
         keyboard_auto_hide: bool,
+        automatic_search: Optional[Callable[[Any, Any], bool]] = None,
     ) -> None:
         bid = id(browser)
-        self._entries[bid] = (_make_weak_ref(browser), on_effective_change)
+        self._entries[bid] = (_make_weak_ref(browser), on_effective_change, automatic_search)
         self._profile_active[bid] = (active_profile, bool(keyboard_auto_hide))
         self._keyboard_hidden.setdefault(bid, False)
 
@@ -968,7 +970,6 @@ class KeyboardAutoHideController:
         self._keyboard_hidden.pop(browser_id, None)
         self._profile_active.pop(browser_id, None)
         self._editable_focused.pop(browser_id, None)
-        self._initial_focus_ignored.discard(browser_id)
 
     def update_browser_policy(self, browser_id: int, active_profile: str, keyboard_auto_hide: bool) -> None:
         self._profile_active[browser_id] = (active_profile, bool(keyboard_auto_hide))
@@ -999,12 +1000,8 @@ class KeyboardAutoHideController:
         return self._im_visible is not None
 
     def set_editable_focus(self, browser_id: int, focused: bool, *, is_initial_setup_search: bool = False) -> None:
-        if is_initial_setup_search and browser_id not in self._initial_focus_ignored:
-            self._initial_focus_ignored.add(browser_id)
-            return
-        if focused:
-            self._initial_focus_ignored.add(browser_id)
-        self._editable_focused[browser_id] = bool(focused)
+        # Activation and focusChanged can describe the same uninterrupted setup focus.
+        self._editable_focused[browser_id] = bool(focused and not is_initial_setup_search)
         if self._im_visible is None:
             self.recompute_for(browser_id)
 
@@ -1038,7 +1035,11 @@ class KeyboardAutoHideController:
         owner = resolve_keyboard_owner_window(focus_w, modal, active_w, fg_win, self._app_is_foreground)
 
         if self._im_visible is not None:
-            should_hide = bool(self._im_visible) and (owner is browser)
+            automatic_search = entry[2]
+            should_hide = (
+                bool(self._im_visible) and owner is browser
+                and not (automatic_search and automatic_search(focus_w, active_w))
+            )
         else:
             # Editable-focus fallback ONLY when inputMethod() is unavailable (None).
             should_hide = bool(self._editable_focused.get(browser_id, False)) and (owner is browser)
@@ -1054,4 +1055,3 @@ class KeyboardAutoHideController:
         self._keyboard_hidden.clear()
         self._profile_active.clear()
         self._editable_focused.clear()
-        self._initial_focus_ignored.clear()

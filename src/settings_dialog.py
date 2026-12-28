@@ -42,6 +42,8 @@ from .config import (
     set_profile_option,
 )
 
+ADDON_VERSION = "3.0.1-beta.1"
+
 # PR 4: Bottom placement and Keyboard Auto-Hide UI controls enabled.
 SHOW_PR4_CONTROLS: bool = True
 TOUCH_MIN_HEIGHT_PT = 44
@@ -475,7 +477,7 @@ def open_settings_dialog(
             )
             banner.setStyleSheet("background-color: #6d4c00; color: #ffffff; padding: 8px; border-radius: 4px;")
         else:
-            banner.setText(f"Editing Kioku Fastbar v2 settings ({ctrl.reason}).")
+            banner.setText(f"Editing settings ({ctrl.reason}).")
             banner.setStyleSheet("padding: 4px;")
 
         replace_btn.setVisible(ctrl.can_replace_protected)
@@ -491,6 +493,8 @@ def open_settings_dialog(
             position = scroll.verticalScrollBar().value()
             scroll.setFocus()
         _clear_layout(content)
+
+        content.addWidget(_configure_label(QLabel(f"Kioku Fastbar v{ADDON_VERSION}", container)))
 
         # Global profile mode
         pm_label = _configure_label(QLabel("Global Profile Mode", container))

@@ -2,14 +2,16 @@
 # -*- coding: utf-8 -*-
 """Standard-library flat-zip `.ankiaddon` packager for Kioku Fastbar v3.0.0+.
 
-Emits ``dist/kioku_fastbar_v<version>.ankiaddon`` with archive root equal to
+Emits ``dist/Kioku-Fastbar-v<version>.ankiaddon`` with archive root equal to
 the contents of ``src/`` (no ``src/`` prefix) using an explicit allowlist.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
-import sys
+import re
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -58,16 +60,18 @@ FORBIDDEN_SUFFIXES: tuple[str, ...] = (".pyc", ".pyo")
 
 def resolve_version(manifest_path: Path) -> str:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    version = manifest.get("human_version") or manifest.get("version")
-    if not isinstance(version, str) or not version.strip():
-        raise ValueError(f"Missing human_version/version in {manifest_path}")
-    return version.strip()
+    version = manifest.get("version")
+    number = r"(?:0|[1-9][0-9]*)"
+    if (not isinstance(version, str) or version != manifest.get("human_version")
+            or not re.fullmatch(rf"{number}\.{number}\.{number}(?:-beta\.[1-9][0-9]*)?", version)):
+        raise ValueError("Expected matching X.Y.Z or X.Y.Z-beta.N versions")
+    return version
 
 
 def build_package(*, src_dir: Path = SRC_DIR, dist_dir: Path = DIST_DIR) -> Path:
     version = resolve_version(src_dir / "manifest.json")
     dist_dir.mkdir(parents=True, exist_ok=True)
-    out_path = dist_dir / f"kioku_fastbar_v{version}.ankiaddon"
+    out_path = dist_dir / f"Kioku-Fastbar-v{version}.ankiaddon"
 
     seen: set[str] = set()
     with zipfile.ZipFile(out_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -86,8 +90,30 @@ def build_package(*, src_dir: Path = SRC_DIR, dist_dir: Path = DIST_DIR) -> Path
     return out_path
 
 
+def deliver_for_testing(folder: Path) -> Path:
+    """Publish one verified package to a fresh folder. Never replace an earlier delivery."""
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=folder.parent) as tmp:
+        staging = Path(tmp) / "package"
+        archive = build_package(dist_dir=staging)
+        with zipfile.ZipFile(archive) as zf:
+            if zf.testzip() is not None or tuple(zf.namelist()) != ALLOWLIST:
+                raise ValueError("Invalid test package")
+        if folder.exists():
+            raise FileExistsError(folder)
+        staging.rename(folder)
+    return folder / archive.name
+
+
 def main() -> int:
-    out = build_package()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--testing", action="store_true", help="Create a new single-file testing folder")
+    args = parser.parse_args()
+    if args.testing:
+        version = resolve_version(SRC_DIR / "manifest.json")
+        out = deliver_for_testing(DIST_DIR / "Testing" / version)
+    else:
+        out = build_package()
     print(f"Packaged {out} ({len(ALLOWLIST)} files)")
     return 0
 

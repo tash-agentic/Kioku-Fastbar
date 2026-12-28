@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import tempfile
 import unittest
 import zipfile
 from pathlib import Path
@@ -20,10 +21,51 @@ CANONICAL_OFL_1_1_LF_SHA256 = "8eea8287e5876b539670cadb82e99f9a7afddec6f6730811b
 
 
 class TestPackageAddonB5(unittest.TestCase):
+    def test_delivery_is_isolated_and_never_overwrites_a_previous_build(self) -> None:
+        from tools.package_addon import deliver_for_testing
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "Testing"
+            archive = deliver_for_testing(folder)
+            self.assertEqual(list(folder.iterdir()), [archive])
+            self.check_archive(archive)
+            previous = archive.read_bytes()
+            with self.assertRaises(FileExistsError):
+                deliver_for_testing(folder)
+            self.assertEqual(archive.read_bytes(), previous)
+            other = folder.parent / "occupied"
+            other.mkdir()
+            (other / "notes.txt").write_text("keep", encoding="utf-8")
+            with self.assertRaises(FileExistsError):
+                deliver_for_testing(other)
+            self.assertEqual(list(other.iterdir()), [other / "notes.txt"])
+
+    def test_version_must_match_and_follow_stable_or_numbered_beta_format(self) -> None:
+        from tools.package_addon import resolve_version
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            for version in ("3.0.1", "3.0.1-beta.12"):
+                path.write_text(json.dumps(dict(version=version, human_version=version)), encoding="utf-8")
+                self.assertEqual(resolve_version(path), version)
+            for version in ("3.0", "3.0.1-beta.0", "3.0.1-beta.01", "../3.0.1", None):
+                path.write_text(json.dumps(dict(version=version, human_version=version)), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    resolve_version(path)
+            path.write_text('{"version":"3.0.1","human_version":"3.0.0"}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                resolve_version(path)
+
     def test_flat_zip_allowlist_exclusions_and_licenses(self) -> None:
-        archive = build_package()
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            archive = build_package(dist_dir=folder)
+            self.assertEqual(list(folder.iterdir()), [archive])
+            self.check_archive(archive)
+
+    def check_archive(self, archive: Path) -> None:
         self.assertTrue(archive.is_file())
-        self.assertEqual(archive.name, "kioku_fastbar_v3.0.0.ankiaddon")
+        self.assertEqual(archive.name, "Kioku-Fastbar-v3.0.1-beta.1.ankiaddon")
 
         with zipfile.ZipFile(archive, "r") as zf:
             names = zf.namelist()
@@ -39,7 +81,12 @@ class TestPackageAddonB5(unittest.TestCase):
             # Manifest and config JSON are valid.
             manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
             self.assertEqual(manifest["package"], "kioku_fastbar")
-            self.assertEqual(manifest["human_version"], "3.0.0")
+            self.assertEqual(manifest["human_version"], "3.0.1-beta.1")
+            self.assertEqual(manifest["version"], manifest["human_version"])
+            self.assertEqual(archive.name, f"Kioku-Fastbar-v{manifest['version']}.ankiaddon")
+            from src.settings_dialog import ADDON_VERSION
+            self.assertEqual(ADDON_VERSION, manifest["version"])
+            self.assertIn(f"Kioku Fastbar v{ADDON_VERSION}", zf.read("config.md").decode("utf-8"))
             self.assertNotIn("conflicts", manifest)
             cfg = json.loads(zf.read("config.json").decode("utf-8"))
             self.assertEqual(cfg["schema_version"], 2)

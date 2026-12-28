@@ -844,6 +844,17 @@ class TestPostWriteConflictAndEditLocks(unittest.TestCase):
 
 
 class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
+    def test_version_is_visible_in_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            qt, state = _build_fake_qt_module()
+            def exercise(_dlg: Any) -> None:
+                self.assertIn("Kioku Fastbar v3.0.1-beta.1", [label.text for label in state["labels"]])
+            state["dialog_exec_hook"] = exercise
+            with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
+                open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
+
     def test_bounded_dialog_size_and_order_row_budget(self) -> None:
         self.assertGreaterEqual(TOUCH_MIN_HEIGHT_PT, 44)
         self.assertGreaterEqual(ORDER_MOVE_BTN_WIDTH_PT, 44)

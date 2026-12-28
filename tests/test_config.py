@@ -590,8 +590,8 @@ class TestSchemaAndManifest(unittest.TestCase):
         manifest = json.loads((REPO_ROOT / "src" / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["package"], PACKAGE_ID)
         self.assertEqual(manifest["name"], "Kioku Fastbar")
-        self.assertEqual(manifest["human_version"], "3.0.0")
-        self.assertEqual(manifest["version"], "3.0.0")
+        self.assertEqual(manifest["human_version"], "3.0.1-beta.1")
+        self.assertEqual(manifest["version"], "3.0.1-beta.1")
         self.assertNotIn("conflicts", manifest)
 
     def test_action_and_legacy_mapping_counts(self) -> None:
