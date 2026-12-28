@@ -2108,6 +2108,8 @@ class TestQtFeedback(unittest.TestCase):
             self.send(b, self.T.MouseButtonRelease, -62)
             self.assertEqual(scroller.state(), self.Scroller.State.Scrolling)
             self.app.sendEvent(b, self.event(self.T.UngrabMouse))
+            b.defaultAction().setEnabled(False)
+            b.defaultAction().setEnabled(True)
             self.assertEqual(scroller.state(), self.Scroller.State.Scrolling)
             self.assertGreater(bar.value(), 0)
             self.press(b)
@@ -2162,7 +2164,7 @@ class TestQtFeedback(unittest.TestCase):
         scroller = self.Scroller.scroller(area.viewport())
         bar = area.horizontalScrollBar()
         b = self.buttons()[1]
-        for reason in ("cancel", "app", "hidden", "window", "ungrab", "viewport", "replace"):
+        for reason in ("cancel", "app", "hidden", "window", "ungrab", "viewport", "disable", "replace"):
             with self.subTest(reason=reason):
                 scroller.stop()
                 bar.setValue(0)
@@ -2186,6 +2188,9 @@ class TestQtFeedback(unittest.TestCase):
                 elif reason in ("ungrab", "viewport"):
                     target = b if reason == "ungrab" else area.viewport()
                     self.app.sendEvent(target, self.event(self.T.UngrabMouse))
+                elif reason == "disable":
+                    b.defaultAction().setEnabled(False)
+                    b.defaultAction().setEnabled(True)
                 elif reason == "cancel":
                     self.app.sendEvent(self.w.windowHandle(), QTouchEvent(self.T.TouchCancel, self.finger))
                 elif reason == "app":
@@ -2206,6 +2211,36 @@ class TestQtFeedback(unittest.TestCase):
                 self.press(b)
                 self.send(b, self.T.MouseButtonRelease)
                 self.assertEqual(self.hits, ["toggle_suspend"])
+
+    def test_hidden_drag_origin_loses_window_release_but_not_next_tap(self):
+        self.w.resize(240, 250)
+        self.app.processEvents()
+        area = self.c._scroll_area
+        scroller = self.Scroller.scroller(area.viewport())
+        button = self.buttons()[1]
+        window = self.w.windowHandle()
+        left = self.Qt.MouseButton.LeftButton
+        origin = button.mapTo(self.w, button.rect().center())
+        self.Test.mousePress(window, left, pos=origin)
+        for dx in (-20, -30, -40):
+            self.Test.mouseMove(window, origin + self.Point(dx, 0))
+            self.Test.qWait(25)
+        self.assertGreater(area.horizontalScrollBar().value(), 0)
+        other = self.buttons()[0]
+        self.app.sendEvent(other, self.event(self.T.UngrabMouse))
+        other.defaultAction().setEnabled(False)
+        other.defaultAction().setEnabled(True)
+        self.assertEqual(scroller.state(), self.Scroller.State.Dragging)
+        self.assertFalse(button.isDown())
+        button.hide()
+        self.app.processEvents()
+        self.Test.mouseRelease(window, left, pos=origin + self.Point(-40, 0))
+        button.show()
+        self.app.processEvents()
+        self.assertFalse(self.hits)
+        self.assertTrue(button.visibleRegion().contains(button.rect().center()))
+        self.Test.mouseClick(window, left, pos=button.mapTo(self.w, button.rect().center()))
+        self.assertEqual(self.hits, ["toggle_suspend"])
 
     def test_popup_cancellation_only_reaches_current_menu(self):
         from PyQt6.QtGui import QTouchEvent

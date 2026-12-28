@@ -3,7 +3,7 @@
 # Kioku Fastbar: an Anki Browser toolbar add-on for Desktop Anki 26.x and Kioku iOS.
 #
 # Modification Notice (2026-12-26):
-#   This is a modified fork ("kioku_fastbar", v3.0.1-beta.2) of upstream
+#   This is a modified fork ("kioku_fastbar", v3.0.1-beta.3) of upstream
 #   "Fastbar with nightmode support" (46611790, v2.13). Changes include:
 #   - Independent Qt 6 proxy QAction engine (no mutation of native/sibling QActions)
 #   - schema_version: 2 Desktop/Mobile profiles with direct meta.json inspection,
@@ -542,6 +542,9 @@ class _ButtonFeedback(QObject):
         self.buttons = dict(items.buttons)
         self.scroller = scroller
         self.viewport = scroller.target() if scroller is not None else None
+        # Drag takeover clears the visual press. The original button can still
+        # lose capture or disappear before the viewport receives a release.
+        self.scroll_origin = None
         self.pointer = self.pressed = self.popup = None
         self.deferred = False
         self.drag_cancels = False
@@ -565,6 +568,8 @@ class _ButtonFeedback(QObject):
             items.connections.append((scroller.stateChanged, self._scroll))
 
     def _scroll(self, state: Any) -> None:
+        if state.name in ("Inactive", "Scrolling"):
+            self.scroll_origin = None
         if state.name in ("Dragging", "Scrolling"):
             self.cancel()
 
@@ -606,6 +611,7 @@ class _ButtonFeedback(QObject):
     def interrupt(self) -> None:
         # Unlike drag takeover, interruption can lose the release that ends
         # QScroller's gesture. Don't let it consume the next independent tap.
+        self.scroll_origin = None
         self.cancel()
         if self.scroller is not None and not is_qt_deleted(self.scroller):
             self.scroller.stop()
@@ -622,14 +628,10 @@ class _ButtonFeedback(QObject):
     def eventFilter(self, button: Any, event: Any) -> bool:
         kind = event.type()
         t = QEvent.Type
-        if kind == t.UngrabMouse and self.popup is None and self.scroller is not None:
-            # Takeover clears pressed, but capture can subsequently be lost
-            # before release. A completed flick has no remaining contact.
-            if self.scroller.state().name in ("Pressed", "Dragging"):
-                self.interrupt()
-                return False
         if button is self.viewport:
-            if kind in (t.Hide, t.Close):
+            if kind in (t.Hide, t.Close) or (
+                kind == t.UngrabMouse and self.popup is None and self.scroller.state().name in ("Pressed", "Dragging")
+            ):
                 self.interrupt()
             return False
         if kind == t.Leave:
@@ -638,7 +640,9 @@ class _ButtonFeedback(QObject):
         elif kind in (t.Hide, t.Close, t.TouchCancel, t.UngrabMouse, t.EnabledChange):
             if kind == t.EnabledChange and button.isEnabled():
                 return False
-            if button is self.pressed or (button is self.popup and kind != t.UngrabMouse):
+            if button is self.scroll_origin and self.popup is None:
+                self.interrupt()
+            elif button is self.pressed or (button is self.popup and kind != t.UngrabMouse):
                 self.cancel()
             elif self.pointer is button:
                 self._pointer()
@@ -652,6 +656,8 @@ class _ButtonFeedback(QObject):
             pointer = is_pointer_event(event)
             self._pointer(button if pointer else None)
             self.pressed = button
+            if self.scroller is not None and self.scroller.state().name == "Pressed":
+                self.scroll_origin = button
             self.origin = event.position()
             # InstantPopup runs a nested event loop on press, before a drag can
             # be recognized. Leave keyboard and fitting mouse popups native.
