@@ -629,6 +629,14 @@ class _ButtonFeedback(QObject):
         kind = event.type()
         t = QEvent.Type
         if button is self.viewport:
+            # A press that stops a flick may be consumed before the child sees
+            # it. The viewport gesture still identifies the new contact.
+            if kind == t.Gesture and self.scroll_origin is None and self.scroller.state().name == "Dragging":
+                gesture = event.gesture(self.scroller.grabbedGesture(self.viewport))
+                if gesture and gesture.state() == Qt.GestureState.GestureStarted and gesture.hasHotSpot():
+                    target = self.viewport.childAt(self.viewport.mapFromGlobal(gesture.hotSpot().toPoint()))
+                    if target in self.buttons:
+                        self.scroll_origin = target
             if kind in (t.Hide, t.Close) or (
                 kind == t.UngrabMouse and self.popup is None and self.scroller.state().name in ("Pressed", "Dragging")
             ):

@@ -2122,6 +2122,50 @@ class TestQtFeedback(unittest.TestCase):
             self.assertEqual(self.hits, ["toggle_suspend"])
             self.hits.clear()
 
+    def test_hidden_flick_stop_target_does_not_swallow_next_tap(self):
+        self.check_flick_stop(disabled=False)
+
+    def test_hidden_disabled_flick_stop_target_does_not_swallow_next_tap(self):
+        self.check_flick_stop(disabled=True)
+
+    def check_flick_stop(self, *, disabled):
+        self.w.resize(240, 250)
+        self.app.processEvents()
+        area = self.c._scroll_area
+        scroller = self.Scroller.scroller(area.viewport())
+        window = self.w.windowHandle()
+        left = self.Qt.MouseButton.LeftButton
+        susp, flag = self.buttons()[1:3]
+        menu = flag.defaultAction().menu()
+        menu.aboutToShow.connect(lambda: self.hits.append("open Flag"))
+        menu.aboutToShow.connect(lambda: self.Timer.singleShot(0, menu.close))
+        if disabled:
+            flag.defaultAction().setEnabled(False)
+        start = susp.mapTo(self.w, susp.rect().center())
+        self.Test.mousePress(window, left, pos=start)
+        for dx in (-20, -40, -60):
+            self.Test.mouseMove(window, start + self.Point(dx, 0))
+            self.Test.qWait(20)
+        self.Test.mouseRelease(window, left, pos=start + self.Point(-60, 0))
+        self.assertEqual(scroller.state(), self.Scroller.State.Scrolling)
+        self.assertGreater(area.horizontalScrollBar().value(), 0)
+        self.assertTrue(flag.visibleRegion().contains(flag.rect().center()))
+        stop = flag.mapTo(self.w, flag.rect().center())
+        self.Test.mousePress(window, left, pos=stop)
+        self.assertFalse(flag.isDown())
+        self.app.sendEvent(susp, self.event(self.T.UngrabMouse))
+        self.assertEqual(scroller.state(), self.Scroller.State.Dragging)
+        flag.hide()
+        self.app.processEvents()
+        self.assertEqual(scroller.state(), self.Scroller.State.Inactive)
+        self.Test.mouseRelease(window, left, pos=stop)
+        flag.show()
+        self.app.processEvents()
+        self.assertFalse(self.hits)
+        self.assertTrue(susp.visibleRegion().contains(susp.rect().center()))
+        self.Test.mouseClick(window, left, pos=susp.mapTo(self.w, susp.rect().center()))
+        self.assertEqual(self.hits, ["toggle_suspend"])
+
     def test_app_deactivation_closes_only_active_menu(self):
         b = self.buttons()[2]
         menu = b.defaultAction().menu()
