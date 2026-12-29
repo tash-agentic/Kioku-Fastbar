@@ -868,7 +868,7 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
             _write_meta(root, PACKAGE_ID, {"config": default_config()})
             qt, state = _build_fake_qt_module()
             def exercise(_dlg: Any) -> None:
-                self.assertIn("Kioku Fastbar v3.0.1-beta.4", [label.text for label in state["labels"]])
+                self.assertIn("Kioku Fastbar v3.0.1-beta.5", [label.text for label in state["labels"]])
             state["dialog_exec_hook"] = exercise
             with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
                 open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
@@ -1263,6 +1263,109 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
             fake_aqt = types.ModuleType("aqt")
             with patch.dict(sys.modules, {"aqt": fake_aqt, "aqt.qt": qt, "kioku": types.ModuleType("kioku")}):
                 open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
+
+    def test_kioku_picker_restores_footer_after_rotation_partial_rebound_and_profile_rebuild(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            mgr = _FakeAddonManager(root)
+            qt, state = _build_fake_qt_module(375, 667)
+
+            def _footer() -> Any:
+                return next(b.parent for b in state["buttons"] if not b.deleted and b.text == "Apply")
+
+            def _combo() -> Any:
+                return next(c for c in state["combos"] if not c.deleted)
+
+            def _profile() -> Any:
+                return next(
+                    c for c in state["combos"] if not c.deleted and [v for _, v in c.items] == ["desktop", "mobile"]
+                )
+
+            def _resize(dlg: Any, width: int, height: int) -> None:
+                dlg.resize(width, height)
+                dlg.resizeEvent(None)
+
+            def _stub_scroll() -> None:
+                scroll = state["scrolls"][0]
+                bar = types.SimpleNamespace(position=0)
+                bar.value = lambda: bar.position
+                bar.setValue = lambda value: setattr(bar, "position", value)
+                scroll.verticalScrollBar = lambda: bar
+
+            def exercise(dlg: Any) -> None:
+                _stub_scroll()
+                footer = _footer()
+
+                for sizes in (((667, 180), (667, 340)), ((667, 340),)):
+                    _resize(dlg, 375, 600)
+                    combo = _combo()
+                    combo.showPopup()
+                    self.assertFalse(footer.isVisible())
+                    _resize(dlg, 375, 380)
+                    self.assertFalse(footer.isVisible())
+                    _resize(dlg, 375, 360)  # Ordinary same-width shrink keeps the footer hidden.
+                    self.assertFalse(footer.isVisible())
+                    for width, height in sizes:
+                        _resize(dlg, width, height)
+                    self.assertTrue(footer.isVisible())
+
+                    landscape = _combo()
+                    landscape.showPopup()
+                    self.assertFalse(footer.isVisible())
+                    _resize(dlg, 667, 180)
+                    self.assertFalse(footer.isVisible())
+                    _resize(dlg, 667, 340)
+                    self.assertTrue(footer.isVisible())
+                    landscape.showPopup()
+                    self.assertFalse(footer.isVisible())
+                    landscape.hidePopup()
+                    self.assertTrue(footer.isVisible())
+
+                _resize(dlg, 375, 600)
+                combo = _combo()
+                other = next(c for c in state["combos"] if not c.deleted and c is not combo)
+                combo.showPopup()
+                self.assertFalse(footer.isVisible())
+                _resize(dlg, 375, 380)
+                self.assertFalse(footer.isVisible())
+                _resize(dlg, 375, 580)  # Partial height rebound without returning to 600.
+                self.assertTrue(footer.isVisible())
+
+                combo.showPopup()
+                self.assertFalse(footer.isVisible())
+                other.hidePopup()  # Stale dismissal from a different control.
+                self.assertFalse(footer.isVisible())
+                other.showPopup()  # Switch directly before the old picker sends its dismissal.
+                combo.hidePopup()
+                self.assertFalse(footer.isVisible())
+                other.hidePopup()
+                self.assertTrue(footer.isVisible())
+
+                profile = _profile()
+                start_index = profile.idx
+                profile.showPopup()
+                self.assertFalse(footer.isVisible())
+                profile.setCurrentIndex(1 - start_index)
+                profile.currentIndexChanged.emit(profile.idx)
+                self.assertTrue(footer.isVisible())
+                self.assertTrue(profile.deleted)
+                self.assertEqual(_profile().currentData(), "mobile" if start_index == 0 else "desktop")
+                profile.hidePopup()  # Destroyed combo must not hide a later picker.
+                rebuilt = _combo()
+                rebuilt.showPopup()
+                self.assertFalse(footer.isVisible())
+                profile.hidePopup()
+                self.assertFalse(footer.isVisible())
+                rebuilt.hidePopup()
+                self.assertTrue(footer.isVisible())
+                self.assertEqual(mgr.write_calls, [])
+
+            state["dialog_exec_hook"] = exercise
+            fake_aqt = types.ModuleType("aqt")
+            with patch.dict(sys.modules, {"aqt": fake_aqt, "aqt.qt": qt, "kioku": types.ModuleType("kioku")}):
+                open_settings_dialog(None, mgr, PACKAGE_ID)
+            self.assertEqual(mgr.write_calls, [])
 
 
 if __name__ == "__main__":

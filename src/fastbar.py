@@ -3,7 +3,7 @@
 # Kioku Fastbar: an Anki Browser toolbar add-on for Desktop Anki 26.x and Kioku iOS.
 #
 # Modification Notice (2026-12-29):
-#   This is a modified fork ("kioku_fastbar", v3.0.1-beta.4) of upstream
+#   This is a modified fork ("kioku_fastbar", v3.0.1-beta.5) of upstream
 #   "Fastbar with nightmode support" (46611790, v2.13). Changes include:
 #   - Independent Qt 6 proxy QAction engine (no mutation of native/sibling QActions)
 #   - schema_version: 2 Desktop/Mobile profiles with direct meta.json inspection,

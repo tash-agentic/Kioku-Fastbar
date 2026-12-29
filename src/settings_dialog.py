@@ -43,7 +43,7 @@ from .config import (
 )
 from .platform import detect_environment
 
-ADDON_VERSION = "3.0.1-beta.4"
+ADDON_VERSION = "3.0.1-beta.5"
 
 # PR 4: Bottom placement and Keyboard Auto-Hide UI controls enabled.
 SHOW_PR4_CONTROLS: bool = True
@@ -392,21 +392,31 @@ def open_settings_dialog(
         return btn
 
     class _SettingsDialog(QDialog):
-        picker_base_height: Optional[int] = None
+        picker_owner: Any = None
+        picker_base_width: Optional[int] = None
+        picker_min_height: Optional[int] = None
         picker_saw_shrink = False
 
         def resizeEvent(self, event: Any) -> None:
             super().resizeEvent(event)
-            # Native picker cancellation can restore the dialog's size without
+            # Native picker cancellation can restore or rotate the dialog without
             # a combo value change or a Qt popup dismissal.
-            if self.picker_base_height is not None:
-                if _dialog_height() < self.picker_base_height:
-                    self.picker_saw_shrink = True
-                elif self.picker_saw_shrink:
-                    self.restore_footer()
+            if self.picker_owner is None:
+                return
+            width, height = _dialog_size()
+            if self.picker_base_width is not None and width != self.picker_base_width:
+                self.restore_footer()
+                return
+            if self.picker_min_height is None or height < self.picker_min_height:
+                self.picker_min_height = height
+                self.picker_saw_shrink = True
+            elif self.picker_saw_shrink and height > self.picker_min_height:
+                self.restore_footer()
 
         def restore_footer(self) -> None:
-            self.picker_base_height = None
+            self.picker_owner = None
+            self.picker_base_width = None
+            self.picker_min_height = None
             self.picker_saw_shrink = False
             footer_host.setVisible(True)
 
@@ -470,20 +480,27 @@ def open_settings_dialog(
     footer.addWidget(cancel_btn, 1, 1)
     outer.addWidget(footer_host)
 
-    def _dialog_height() -> int:
+    def _dialog_size() -> tuple[int, int]:
+        width = dlg.width
         height = dlg.height
-        return int(height() if callable(height) else height)
+        return (
+            int(width() if callable(width) else width),
+            int(height() if callable(height) else height),
+        )
 
     class _PickerComboBox(QComboBox):
         def showPopup(self) -> None:
-            if dlg.picker_base_height is None:
-                dlg.picker_base_height = _dialog_height()
+            if dlg.picker_owner is not self:
+                dlg.picker_owner = self
+                dlg.picker_base_width, dlg.picker_min_height = _dialog_size()
+                dlg.picker_saw_shrink = False
                 footer_host.setVisible(False)
             super().showPopup()
 
         def hidePopup(self) -> None:
             super().hidePopup()
-            dlg.restore_footer()
+            if dlg.picker_owner is self:
+                dlg.restore_footer()
 
     def _new_combo(parent: Any) -> Any:
         combo = _PickerComboBox(parent) if native_picker else QComboBox(parent)
@@ -517,6 +534,9 @@ def open_settings_dialog(
         width_hint_label.setStyleSheet("color: #b26a00; padding: 4px;" if hint else "")
 
     def _refresh_ui(focus_key: str = "") -> None:
+        if native_picker and dlg.picker_owner is not None:
+            # Rebuilding content destroys the combo that opened the picker.
+            dlg.restore_footer()
         ro = ctrl.is_read_only
         editable = ctrl.is_editable
         if ro:
