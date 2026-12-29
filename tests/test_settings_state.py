@@ -367,6 +367,31 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
             for slot in list(self._slots):
                 slot(*args)
 
+    class QRect:
+        def __init__(self, x: Any = 0, y: int = 0, w: int = 0, h: int = 0) -> None:
+            if isinstance(x, QRect):
+                self._x, self._y, self._w, self._h = x._x, x._y, x._w, x._h
+            else:
+                self._x, self._y, self._w, self._h = int(x), int(y), int(w), int(h)
+
+        def x(self) -> int:
+            return self._x
+
+        def y(self) -> int:
+            return self._y
+
+        def width(self) -> int:
+            return self._w
+
+        def height(self) -> int:
+            return self._h
+
+        def bottom(self) -> int:
+            return self._y + self._h - 1
+
+        def adjusted(self, dx1: int, dy1: int, dx2: int, dy2: int) -> QRect:
+            return QRect(self._x + dx1, self._y + dy1, self._w - dx1 + dx2, self._h - dy1 + dy2)
+
     class _LayoutItem:
         def __init__(self, widget: Any = None, layout: Any = None) -> None:
             self._widget = widget
@@ -384,8 +409,18 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
             self.items: list[_LayoutItem] = []
             self.margins: tuple[int, int, int, int] = (0, 0, 0, 0)
             self.spacing: int = 0
+            self._geometry = QRect()
             if parent is not None and hasattr(parent, "_set_layout"):
                 parent._set_layout(self)
+
+        def parentWidget(self) -> Any:
+            return self.parent
+
+        def geometry(self) -> QRect:
+            return QRect(self._geometry)
+
+        def setGeometry(self, rect: Any) -> None:
+            self._geometry = QRect(rect)
 
         def setContentsMargins(self, l: int, t: int, r: int, b: int) -> None:
             self.margins = (l, t, r, b)
@@ -439,6 +474,7 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
             self.size_policy: Any = None
             self.focused: bool = False
             self.deleted: bool = False
+            self.contents_margins: tuple[int, int, int, int] = (0, 0, 0, 0)
 
         def _set_layout(self, lay: Any) -> None:
             self.layout_obj = lay
@@ -448,6 +484,23 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
 
         def setParent(self, p: Any) -> None:
             self.parent = p
+
+        def contentsRect(self) -> QRect:
+            left, top, right, bottom = self.contents_margins
+            return QRect(
+                left,
+                top,
+                max(0, int(self.width or 0) - left - right),
+                max(0, int(self.height or 0) - top - bottom),
+            )
+
+        def setContentsMargins(self, l: int, t: int, r: int, b: int) -> None:
+            self.contents_margins = (l, t, r, b)
+            self._relayout()
+
+        def _relayout(self) -> None:
+            if self.layout_obj is not None and self.width and self.height:
+                self.layout_obj.setGeometry(self.contentsRect())
 
         def deleteLater(self) -> None:
             if self.deleted:
@@ -470,6 +523,7 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
         def resize(self, w: int, h: int) -> None:
             self.width = w
             self.height = h
+            self._relayout()
 
         def setEnabled(self, val: bool) -> None:
             self.enabled = bool(val)
@@ -526,6 +580,7 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
             pass
 
         def exec(self) -> bool:
+            self._relayout()
             if self.title == "Replace Protected Config?" and state["preview_exec_hook"] is not None:
                 state["preview_exec_hook"](self)
             elif self.title == "Kioku Fastbar Settings" and state["dialog_exec_hook"] is not None:
@@ -711,6 +766,32 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
     return mod, state
 
 
+def _kioku_modules(qt: types.ModuleType, overlap: dict[str, int]) -> dict[str, Any]:
+    windows = types.ModuleType("kioku.windows")
+    windows.keyboard_overlap = lambda _w: overlap["pt"]  # type: ignore[attr-defined]
+    return {
+        "aqt": types.ModuleType("aqt"),
+        "aqt.qt": qt,
+        "kioku": types.ModuleType("kioku"),
+        "kioku.windows": windows,
+    }
+
+
+def _apply_kioku_host(dlg: Any, overlap: dict[str, int], pt: int, margins: tuple[int, int, int, int]) -> None:
+    overlap["pt"] = pt
+    dlg.setContentsMargins(*margins)
+
+
+def _outer_insets(dlg: Any) -> tuple[int, int, int, int]:
+    geom = dlg.layout().geometry()
+    return (
+        geom.x(),
+        geom.y(),
+        int(dlg.width) - geom.x() - geom.width(),
+        int(dlg.height) - 1 - geom.bottom(),
+    )
+
+
 class TestPostWriteConflictAndEditLocks(unittest.TestCase):
     def test_post_write_conflict_on_save_and_apply_never_rebases_or_reports_success(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -874,7 +955,7 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
             _write_meta(root, PACKAGE_ID, {"config": default_config()})
             qt, state = _build_fake_qt_module()
             def exercise(_dlg: Any) -> None:
-                self.assertIn("Kioku Fastbar v3.0.1-beta.6", [label.text for label in state["labels"]])
+                self.assertIn("Kioku Fastbar v3.0.1-beta.7", [label.text for label in state["labels"]])
             state["dialog_exec_hook"] = exercise
             with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
                 open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
@@ -1196,7 +1277,7 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
             with patch("src.platform.sys.platform", "win32"):
                 self.assertTrue(uses_native_settings_picker())
 
-    def test_desktop_dropdown_keeps_footer_visible(self) -> None:
+    def test_desktop_resize_reflows_outer_layout(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             _write_meta(root, PACKAGE_ID, {"config": default_config()})
@@ -1205,421 +1286,162 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
             def exercise(dlg: Any) -> None:
                 footer = next(b.parent for b in state["buttons"] if not b.deleted and b.text == "Apply")
                 combo = next(c for c in state["combos"] if not c.deleted)
+                self.assertEqual(type(combo).__name__, "QComboBox")
                 self.assertTrue(footer.isVisible())
-                combo.showPopup()
-                self.assertTrue(footer.isVisible())
-                dlg.resize(dlg.width, dlg.height - 220)
-                dlg.resizeEvent(None)
-                self.assertTrue(footer.isVisible())
-                combo.hidePopup()
+                before = dlg.layout().geometry()
+                dlg.resize(int(dlg.width), int(dlg.height) - 80)
+                after = dlg.layout().geometry()
+                self.assertEqual((after.x(), after.y(), after.width()), (before.x(), before.y(), before.width()))
+                self.assertEqual(after.height(), before.height() - 80)
                 self.assertTrue(footer.isVisible())
 
             state["dialog_exec_hook"] = exercise
             with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
                 sys.modules.pop("kioku", None)
+                sys.modules.pop("kioku.windows", None)
                 open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
 
-    def test_kioku_picker_hides_footer_and_restores_after_cancel_select_and_reopen(self) -> None:
+    def test_kioku_host_overlap_pins_bottom_and_honors_insets(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             _write_meta(root, PACKAGE_ID, {"config": default_config()})
-            qt, state = _build_fake_qt_module(375, 667)
-
-            def _footer() -> Any:
-                return next(b.parent for b in state["buttons"] if not b.deleted and b.text == "Apply")
-
-            def _combo() -> Any:
-                return next(c for c in state["combos"] if not c.deleted)
-
-            def _close_picker_by_resize(dlg: Any) -> None:
-                base_h = dlg.height
-                dlg.resize(dlg.width, base_h - 220)
-                dlg.resizeEvent(None)
-                self.assertFalse(_footer().isVisible())
-                dlg.resize(dlg.width, base_h)
-                dlg.resizeEvent(None)
-                self.assertTrue(_footer().isVisible())
+            qt, state = _build_fake_qt_module(390, 844)
+            overlap = {"pt": 0}
+            rest = (8, 92, 10, 34)
 
             def exercise(dlg: Any) -> None:
-                footer = _footer()
-                combo = _combo()
-                start_index = combo.idx
-                start_h = dlg.height
-                self.assertTrue(footer.isVisible())
+                dlg.resize(390, 844)
+                _apply_kioku_host(dlg, overlap, 0, rest)
+                self.assertEqual(_outer_insets(dlg), rest)
+                rest_bottom = dlg.layout().geometry().bottom()
 
-                # Same-width shrink without an open picker must leave the footer alone.
-                dlg.resize(dlg.width, start_h - 220)
-                dlg.resizeEvent(None)
-                self.assertTrue(footer.isVisible())
-                dlg.resize(dlg.width, start_h)
-                dlg.resizeEvent(None)
-                self.assertTrue(footer.isVisible())
+                _apply_kioku_host(dlg, overlap, 0, (8, 92, 10, 50))
+                self.assertEqual(_outer_insets(dlg)[3], 50)
+                _apply_kioku_host(dlg, overlap, 0, rest)
+                self.assertEqual(dlg.layout().geometry().bottom(), rest_bottom)
 
-                combo.showPopup()
-                self.assertTrue(footer.isVisible())  # Unchanged-size overlay covers a still-visible footer.
-                combo.hidePopup()
-                self.assertTrue(footer.isVisible())
+                for pt, bottom in ((264, 264), (310, 310), (264, 264)):
+                    _apply_kioku_host(dlg, overlap, pt, (12, 92, 10, bottom))
+                    self.assertEqual((dlg.width, dlg.height), (390, 844))
+                    self.assertEqual(_outer_insets(dlg), (12, 92, 10, 34))
+                    self.assertEqual(dlg.layout().geometry().bottom(), rest_bottom)
 
-                combo.showPopup()
-                self.assertTrue(footer.isVisible())
-                _close_picker_by_resize(dlg)  # Cancel: no value or focus change.
-                self.assertEqual(combo.idx, start_index)
-
-                combo.showPopup()
-                self.assertTrue(footer.isVisible())
-                combo.setCurrentIndex(combo.idx)  # Re-select the same value.
-                _close_picker_by_resize(dlg)
-                self.assertEqual(combo.idx, start_index)
-
-                combo.showPopup()
-                self.assertTrue(footer.isVisible())
-                combo.setCurrentIndex(start_index + 1)
-                base_h = dlg.height
-                dlg.resize(dlg.width, base_h - 220)
-                dlg.resizeEvent(None)
-                self.assertFalse(footer.isVisible())
-                combo.hidePopup()  # Dismissal restores even if the sheet has not rebound yet.
-                self.assertTrue(footer.isVisible())
-                dlg.resize(dlg.width, base_h)
-                dlg.resizeEvent(None)
-                self.assertTrue(footer.isVisible())
-                self.assertEqual(combo.idx, start_index + 1)
+                _apply_kioku_host(dlg, overlap, 0, rest)
+                self.assertEqual(_outer_insets(dlg), rest)
+                dlg.resize(844, 390)
+                landscape = (8, 40, 8, 21)
+                _apply_kioku_host(dlg, overlap, 0, landscape)
+                self.assertEqual(_outer_insets(dlg), landscape)
 
             state["dialog_exec_hook"] = exercise
-            fake_aqt = types.ModuleType("aqt")
-            with patch.dict(sys.modules, {"aqt": fake_aqt, "aqt.qt": qt, "kioku": types.ModuleType("kioku")}):
+            with patch.dict(sys.modules, _kioku_modules(qt, overlap)):
                 open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
 
-    def test_kioku_picker_restores_footer_after_rotation_partial_rebound_and_profile_rebuild(self) -> None:
+    def test_kioku_without_overlap_api_learns_safe_bottom_and_tracks_rotation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            qt, state = _build_fake_qt_module(390, 844)
+
+            def exercise(dlg: Any) -> None:
+                dlg.resize(390, 844)
+                for bottom in (34, 264, 34):
+                    dlg.setContentsMargins(0, 92, 0, bottom)
+                    self.assertEqual(_outer_insets(dlg), (0, 92, 0, 34))
+                dlg.windowHandle = lambda: types.SimpleNamespace(
+                    safeAreaMargins=lambda: types.SimpleNamespace(bottom=lambda: 21)
+                )
+                dlg.resize(844, 390)
+                dlg.setContentsMargins(47, 44, 47, 110)
+                self.assertEqual(_outer_insets(dlg), (47, 44, 47, 21))
+
+            state["dialog_exec_hook"] = exercise
+            with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt, "kioku": types.ModuleType("kioku")}):
+                sys.modules.pop("kioku.windows", None)
+                open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
+
+    def test_kioku_silent_picker_keeps_actions_rebuild_and_apply(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             _write_meta(root, PACKAGE_ID, {"config": default_config()})
             mgr = _FakeAddonManager(root)
-            qt, state = _build_fake_qt_module(375, 667)
+            qt, state = _build_fake_qt_module(390, 844)
+            overlap = {"pt": 0}
+            rest = (8, 92, 10, 34)
 
             def _footer() -> Any:
                 return next(b.parent for b in state["buttons"] if not b.deleted and b.text == "Apply")
 
-            def _combo() -> Any:
-                return next(c for c in state["combos"] if not c.deleted)
+            def _button(label: str) -> Any:
+                return next(b for b in state["buttons"] if not b.deleted and b.text == label)
 
-            def _profile() -> Any:
-                return next(
-                    c for c in state["combos"] if not c.deleted and [v for _, v in c.items] == ["desktop", "mobile"]
-                )
+            def _combo(values: list[str]) -> Any:
+                return next(c for c in state["combos"] if not c.deleted and [v for _, v in c.items] == values)
 
-            def _resize(dlg: Any, width: int, height: int) -> None:
-                dlg.resize(width, height)
-                dlg.resizeEvent(None)
+            def _assert_actions() -> None:
+                footer = _footer()
+                self.assertTrue(footer.isVisible())
+                for label in ("Apply", "Save", "Reload", "Cancel"):
+                    btn = _button(label)
+                    self.assertTrue(btn.enabled)
+                    self.assertIs(btn.parent, footer)
 
-            def _stub_scroll() -> None:
+            def exercise(dlg: Any) -> None:
+                dlg.resize(390, 844)
+                _apply_kioku_host(dlg, overlap, 0, rest)
+                rest_bottom = dlg.layout().geometry().bottom()
+                mode = _combo(["auto", "desktop", "mobile"])
+                density = _combo(["short_labels", "compact", "full_labels"])
+                start_density = density.currentData()
+                _assert_actions()
+
+                mode.setCurrentIndex(mode.findData("desktop"))
+                mode.currentIndexChanged.emit(mode.idx)
+                _apply_kioku_host(dlg, overlap, 264, (8, 92, 10, 264))
+                self.assertEqual(dlg.layout().geometry().bottom(), rest_bottom)
+                _assert_actions()
+                self.assertEqual(_combo(["auto", "desktop", "mobile"]).currentData(), "desktop")
+
+                density = _combo(["short_labels", "compact", "full_labels"])
+                density.setCurrentIndex(density.idx)
+                _apply_kioku_host(dlg, overlap, 310, (8, 92, 10, 310))
+                self.assertEqual(_combo(["short_labels", "compact", "full_labels"]).currentData(), start_density)
+                self.assertEqual(dlg.layout().geometry().bottom(), rest_bottom)
+
+                next_density = "compact" if start_density != "compact" else "short_labels"
+                density = _combo(["short_labels", "compact", "full_labels"])
+                density.setCurrentIndex(density.findData(next_density))
+                density.currentIndexChanged.emit(density.idx)
+                _apply_kioku_host(dlg, overlap, 0, rest)
+                _assert_actions()
+                self.assertEqual(_combo(["short_labels", "compact", "full_labels"]).currentData(), next_density)
+                self.assertEqual(mgr.write_calls, [])
+
+                _apply_kioku_host(dlg, overlap, 264, (8, 92, 10, 264))
                 scroll = state["scrolls"][0]
                 bar = types.SimpleNamespace(position=0)
                 bar.value = lambda: bar.position
                 bar.setValue = lambda value: setattr(bar, "position", value)
                 scroll.verticalScrollBar = lambda: bar
-
-            def exercise(dlg: Any) -> None:
-                _stub_scroll()
-                footer = _footer()
-
-                for sizes in (((667, 180), (667, 340)), ((667, 340),)):
-                    _resize(dlg, 375, 600)
-                    combo = _combo()
-                    combo.showPopup()
-                    self.assertTrue(footer.isVisible())
-                    _resize(dlg, 375, 380)
-                    self.assertFalse(footer.isVisible())
-                    _resize(dlg, 375, 360)  # Ordinary same-width shrink keeps the footer hidden.
-                    self.assertFalse(footer.isVisible())
-                    for width, height in sizes:
-                        _resize(dlg, width, height)
-                    self.assertTrue(footer.isVisible())
-
-                    landscape = _combo()
-                    landscape.showPopup()
-                    self.assertTrue(footer.isVisible())
-                    _resize(dlg, 667, 180)
-                    self.assertFalse(footer.isVisible())
-                    _resize(dlg, 667, 340)
-                    self.assertTrue(footer.isVisible())
-                    landscape.showPopup()
-                    self.assertTrue(footer.isVisible())
-                    landscape.hidePopup()
-                    self.assertTrue(footer.isVisible())
-
-                _resize(dlg, 375, 600)
-                combo = _combo()
-                other = next(c for c in state["combos"] if not c.deleted and c is not combo)
-                combo.showPopup()
-                self.assertTrue(footer.isVisible())
-                _resize(dlg, 375, 380)
-                self.assertFalse(footer.isVisible())
-                _resize(dlg, 375, 580)  # Partial height rebound without returning to 600.
-                self.assertTrue(footer.isVisible())
-
-                _resize(dlg, 375, 600)
-                combo = _combo()
-                other = next(c for c in state["combos"] if not c.deleted and c is not combo)
-                combo.showPopup()
-                self.assertTrue(footer.isVisible())
-                _resize(dlg, 375, 380)
-                self.assertFalse(footer.isVisible())
-                other.hidePopup()  # Stale dismissal from a different control.
-                self.assertFalse(footer.isVisible())
-                other.showPopup()  # Switch directly before the old picker sends its dismissal.
-                self.assertFalse(footer.isVisible())  # Still shrunk, so the footer stays hidden.
-                combo.hidePopup()
-                self.assertFalse(footer.isVisible())
-                other.hidePopup()
-                self.assertTrue(footer.isVisible())
-
-                _resize(dlg, 375, 600)
-                profile = _profile()
-                start_index = profile.idx
-                profile.showPopup()
-                self.assertTrue(footer.isVisible())
-                _resize(dlg, 375, 380)
-                self.assertFalse(footer.isVisible())
-                profile.setCurrentIndex(1 - start_index)
-                profile.currentIndexChanged.emit(profile.idx)
-                self.assertTrue(footer.isVisible())
+                profile = _combo(["desktop", "mobile"])
+                profile.setCurrentIndex(1)
+                profile.currentIndexChanged.emit(1)
                 self.assertTrue(profile.deleted)
-                self.assertEqual(_profile().currentData(), "mobile" if start_index == 0 else "desktop")
-                profile.hidePopup()  # Destroyed combo must not hide a later picker.
-                _resize(dlg, 375, 600)  # Rebuild restored the footer; give the next picker a fresh size.
-                rebuilt = _combo()
-                rebuilt.showPopup()
-                self.assertTrue(footer.isVisible())
-                _resize(dlg, 375, 380)
-                self.assertFalse(footer.isVisible())
-                profile.hidePopup()
-                self.assertFalse(footer.isVisible())
-                rebuilt.hidePopup()
-                self.assertTrue(footer.isVisible())
+                self.assertEqual(_combo(["desktop", "mobile"]).currentData(), "mobile")
+                self.assertEqual(dlg.layout().geometry().bottom(), rest_bottom)
+                _assert_actions()
                 self.assertEqual(mgr.write_calls, [])
 
-            state["dialog_exec_hook"] = exercise
-            fake_aqt = types.ModuleType("aqt")
-            with patch.dict(sys.modules, {"aqt": fake_aqt, "aqt.qt": qt, "kioku": types.ModuleType("kioku")}):
-                open_settings_dialog(None, mgr, PACKAGE_ID)
-            self.assertEqual(mgr.write_calls, [])
-
-    def test_kioku_unchanged_picker_keeps_footer_without_hide_or_resize(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            _write_meta(root, PACKAGE_ID, {"config": default_config()})
-            mgr = _FakeAddonManager(root)
-            qt, state = _build_fake_qt_module(375, 667)
-
-            def _footer() -> Any:
-                return next(b.parent for b in state["buttons"] if not b.deleted and b.text == "Apply")
-
-            def _button(label: str) -> Any:
-                return next(b for b in state["buttons"] if not b.deleted and b.text == label)
-
-            def _mode_combo() -> Any:
-                return next(
-                    c for c in state["combos"] if not c.deleted and [v for _, v in c.items] == ["auto", "desktop", "mobile"]
-                )
-
-            def exercise(_dlg: Any) -> None:
-                footer = _footer()
-                mode = _mode_combo()
-                self.assertTrue(footer.isVisible())
-                mode.showPopup()
-                self.assertTrue(footer.isVisible())
-                for label in ("Apply", "Save", "Reload", "Cancel"):
-                    self.assertTrue(_button(label).enabled)
-                    self.assertIs(_button(label).parent, footer)
-                # Native overlay stayed the same size and never sent hidePopup.
-                self.assertTrue(footer.isVisible())
-                self.assertEqual(mgr.write_calls, [])
-
-            state["dialog_exec_hook"] = exercise
-            fake_aqt = types.ModuleType("aqt")
-            with patch.dict(sys.modules, {"aqt": fake_aqt, "aqt.qt": qt, "kioku": types.ModuleType("kioku")}):
-                open_settings_dialog(None, mgr, PACKAGE_ID)
-            self.assertEqual(mgr.write_calls, [])
-            self.assertEqual(_saved_config(root)["profile_mode"], "auto")
-
-    def test_kioku_picker_restores_footer_after_shrink_then_activation_or_index_change(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            _write_meta(root, PACKAGE_ID, {"config": default_config()})
-            qt, state = _build_fake_qt_module(375, 667)
-
-            def _footer() -> Any:
-                return next(b.parent for b in state["buttons"] if not b.deleted and b.text == "Apply")
-
-            def _combo() -> Any:
-                return next(c for c in state["combos"] if not c.deleted)
-
-            def _shrink(dlg: Any) -> int:
-                base_h = dlg.height
-                dlg.resize(dlg.width, base_h - 220)
-                dlg.resizeEvent(None)
-                self.assertFalse(_footer().isVisible())
-                return base_h
-
-            def exercise(dlg: Any) -> None:
-                footer = _footer()
-                combo = _combo()
-                start_index = combo.idx
-                self.assertTrue(footer.isVisible())
-
-                combo.showPopup()
-                self.assertTrue(footer.isVisible())
-                base_h = _shrink(dlg)
-                combo.setCurrentIndex(start_index)  # Same selection: activated, no index change.
-                combo.activated.emit(start_index)
-                self.assertTrue(footer.isVisible())
-                self.assertEqual(combo.idx, start_index)
-                dlg.resize(dlg.width, base_h)
-                dlg.resizeEvent(None)
-                self.assertTrue(footer.isVisible())
-
-                combo.showPopup()
-                self.assertTrue(footer.isVisible())
-                base_h = _shrink(dlg)
-                combo.setCurrentIndex(start_index + 1)
-                combo.currentIndexChanged.emit(start_index + 1)
-                self.assertTrue(footer.isVisible())
-                self.assertEqual(combo.idx, start_index + 1)
-                dlg.resize(dlg.width, base_h)
-                dlg.resizeEvent(None)
-                self.assertTrue(footer.isVisible())
-
-            state["dialog_exec_hook"] = exercise
-            fake_aqt = types.ModuleType("aqt")
-            with patch.dict(sys.modules, {"aqt": fake_aqt, "aqt.qt": qt, "kioku": types.ModuleType("kioku")}):
-                open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
-
-    def test_kioku_global_profile_mode_switches_keep_actions_and_apply_persists_on_click(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            _write_meta(root, PACKAGE_ID, {"config": default_config()})
-            mgr = _FakeAddonManager(root)
-            qt, state = _build_fake_qt_module(375, 667)
-
-            def _footer() -> Any:
-                return next(b.parent for b in state["buttons"] if not b.deleted and b.text == "Apply")
-
-            def _button(label: str) -> Any:
-                return next(b for b in state["buttons"] if not b.deleted and b.text == label)
-
-            def _mode_combo() -> Any:
-                return next(
-                    c for c in state["combos"] if not c.deleted and [v for _, v in c.items] == ["auto", "desktop", "mobile"]
-                )
-
-            def _density_combo() -> Any:
-                return next(
-                    c
-                    for c in state["combos"]
-                    if not c.deleted and [v for _, v in c.items] == ["short_labels", "compact", "full_labels"]
-                )
-
-            def _assert_actions_available() -> None:
-                footer = _footer()
-                self.assertTrue(footer.isVisible())
-                for label in ("Apply", "Save", "Reload", "Cancel"):
-                    btn = _button(label)
-                    self.assertTrue(btn.enabled, f"{label} must stay enabled")
-                    self.assertIs(btn.parent, footer)
-
-            def _shrink(dlg: Any) -> int:
-                base_h = dlg.height
-                dlg.resize(dlg.width, base_h - 220)
-                dlg.resizeEvent(None)
-                self.assertFalse(_footer().isVisible())
-                return base_h
-
-            def _restore_height(dlg: Any, base_h: int) -> None:
-                dlg.resize(dlg.width, base_h)
-                dlg.resizeEvent(None)
-                _assert_actions_available()
-
-            def _select(combo: Any, value: str) -> None:
-                idx = combo.findData(value)
-                self.assertGreaterEqual(idx, 0)
-                combo.setCurrentIndex(idx)
-                combo.currentIndexChanged.emit(idx)
-
-            def exercise(dlg: Any) -> None:
-                start_density = _density_combo().currentData()
-                _assert_actions_available()
-                self.assertEqual(_mode_combo().currentData(), "auto")
-                self.assertEqual(mgr.write_calls, [])
-                self.assertEqual(_saved_config(root)["profile_mode"], "auto")
-
-                # Repeated Global Profile Mode: no hidePopup and no resize.
-                for value in ("desktop", "mobile", "auto"):
-                    mode = _mode_combo()
-                    mode.showPopup()
-                    self.assertTrue(_footer().isVisible())
-                    _select(mode, value)
-                    _assert_actions_available()
-                    self.assertEqual(_mode_combo().currentData(), value)
-                    self.assertEqual(mgr.write_calls, [])
-                    self.assertEqual(_saved_config(root)["profile_mode"], "auto")
-
-                # Repeated Global Profile Mode after a same-width shrink, still no hidePopup.
-                for value in ("desktop", "mobile", "auto", "desktop"):
-                    mode = _mode_combo()
-                    mode.showPopup()
-                    self.assertTrue(_footer().isVisible())
-                    base_h = _shrink(dlg)
-                    _select(mode, value)
-                    _assert_actions_available()
-                    self.assertEqual(_mode_combo().currentData(), value)
-                    _restore_height(dlg, base_h)
-                    self.assertEqual(mgr.write_calls, [])
-                    self.assertEqual(_saved_config(root)["profile_mode"], "auto")
-
-                # Another dropdown: cancel, same selection, then a changed selection.
-                density = _density_combo()
-                density.showPopup()
-                self.assertTrue(_footer().isVisible())
-                density.hidePopup()
-                _assert_actions_available()
-                self.assertEqual(_density_combo().currentData(), start_density)
-
-                density = _density_combo()
-                density.showPopup()
-                self.assertTrue(_footer().isVisible())
-                base_h = _shrink(dlg)
-                density.setCurrentIndex(density.idx)
-                density.activated.emit(density.idx)
-                _assert_actions_available()
-                _restore_height(dlg, base_h)
-                self.assertEqual(_density_combo().currentData(), start_density)
-
-                next_density = "compact" if start_density != "compact" else "short_labels"
-                density = _density_combo()
-                density.showPopup()
-                self.assertTrue(_footer().isVisible())
-                base_h = _shrink(dlg)
-                _select(density, next_density)
-                _assert_actions_available()
-                density.hidePopup()
-                _restore_height(dlg, base_h)
-                self.assertEqual(_density_combo().currentData(), next_density)
-                self.assertEqual(mgr.write_calls, [])
-                self.assertEqual(_saved_config(root)["profiles"]["desktop"]["density"], start_density)
-
+                _apply_kioku_host(dlg, overlap, 0, rest)
                 _button("Apply").clicked.emit()
                 self.assertEqual(len(mgr.write_calls), 1)
                 saved = mgr.write_calls[0][1]
                 self.assertEqual(saved["profile_mode"], "desktop")
                 self.assertEqual(saved["profiles"]["desktop"]["density"], next_density)
-                self.assertEqual(_saved_config(root)["profile_mode"], "desktop")
-                self.assertEqual(_saved_config(root)["profiles"]["desktop"]["density"], next_density)
-                _assert_actions_available()
+                _assert_actions()
 
             state["dialog_exec_hook"] = exercise
-            fake_aqt = types.ModuleType("aqt")
-            with patch.dict(sys.modules, {"aqt": fake_aqt, "aqt.qt": qt, "kioku": types.ModuleType("kioku")}):
+            with patch.dict(sys.modules, _kioku_modules(qt, overlap)):
                 open_settings_dialog(None, mgr, PACKAGE_ID)
             self.assertEqual(len(mgr.write_calls), 1)
             self.assertEqual(_saved_config(root)["profile_mode"], "desktop")

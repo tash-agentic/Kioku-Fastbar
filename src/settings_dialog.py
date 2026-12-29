@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import sys
 from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
@@ -43,7 +44,7 @@ from .config import (
 )
 from .platform import detect_environment
 
-ADDON_VERSION = "3.0.1-beta.6"
+ADDON_VERSION = "3.0.1-beta.7"
 
 # PR 4: Bottom placement and Keyboard Auto-Hide UI controls enabled.
 SHOW_PR4_CONTROLS: bool = True
@@ -85,9 +86,61 @@ def compute_bounded_dialog_size(
 
 
 def uses_native_settings_picker() -> bool:
-    """True when Settings combos open a Kioku/iOS native picker that resizes the dialog."""
+    """True when Settings combos open a Kioku/iOS native picker overlay."""
     env = detect_environment()
     return env.kioku_loaded or env.sys_platform == "ios"
+
+
+def _kioku_keyboard_overlap(widget: Any) -> Optional[int]:
+    windows = sys.modules.get("kioku.windows")
+    overlap_fn = getattr(windows, "keyboard_overlap", None)
+    if not callable(overlap_fn):
+        return None
+    try:
+        return max(0, int(overlap_fn(widget)))
+    except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+        logger.debug("Kioku Fastbar: keyboard_overlap failed: %s", exc)
+        return None
+
+
+def _safe_bottom(widget: Any) -> int:
+    try:
+        handle = widget.windowHandle()
+        return 0 if handle is None else max(0, int(handle.safeAreaMargins().bottom()))
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        return 0
+
+
+def _widget_height(widget: Any) -> int:
+    height = widget.height
+    return int(height() if callable(height) else (height or 0))
+
+
+def _keep_kioku_resting_bottom(layout: Any, rect: Any) -> Any:
+    """Keep the outer layout on the resting safe bottom while a native panel overlaps."""
+    parent = layout.parentWidget()
+    if parent is None:
+        return rect
+    try:
+        inset = max(0, _widget_height(parent) - 1 - int(rect.bottom()))
+        overlap = _kioku_keyboard_overlap(parent)
+        if overlap == 0:
+            layout._rest_inset = inset
+            return rect
+        # Kioku adds the panel to the window's bottom margin. Extend only our
+        # layout back under it, keeping Kioku's title bar and side insets.
+        rest = _safe_bottom(parent) or layout._rest_inset
+        # Without an overlap signal the initial zero may precede the safe area.
+        if overlap is None and not rest:
+            layout._rest_inset = inset
+            return rect
+        if rest is not None and inset > rest:
+            return rect.adjusted(0, 0, 0, inset - rest)
+        if overlap is None:
+            layout._rest_inset = inset
+    except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+        logger.debug("Kioku Fastbar: resting bottom layout skipped: %s", exc)
+    return rect
 
 
 def estimate_order_row_min_width_pt() -> int:
@@ -391,46 +444,20 @@ def open_settings_dialog(
         btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         return btn
 
-    class _SettingsDialog(QDialog):
-        picker_owner: Any = None
-        picker_base_width: Optional[int] = None
-        picker_min_height: Optional[int] = None
-        picker_saw_shrink = False
+    class _KiokuRestingBottomLayout(QVBoxLayout):
+        def __init__(self, parent: Any = None) -> None:
+            super().__init__(parent)
+            self._rest_inset: Optional[int] = None
 
-        def resizeEvent(self, event: Any) -> None:
-            super().resizeEvent(event)
-            # Native sheets can leave the dialog size unchanged; only a same-width
-            # shrink should hide the footer so it cannot jump above the picker.
-            if self.picker_owner is None:
-                return
-            width, height = _dialog_size()
-            if self.picker_base_width is not None and width != self.picker_base_width:
-                self.restore_footer()
-                return
-            if self.picker_min_height is not None and height < self.picker_min_height:
-                self.picker_min_height = height
-                self.picker_saw_shrink = True
-                footer_host.setVisible(False)
-            elif (
-                self.picker_saw_shrink
-                and self.picker_min_height is not None
-                and height > self.picker_min_height
-            ):
-                self.restore_footer()
+        def setGeometry(self, rect: Any) -> None:
+            super().setGeometry(_keep_kioku_resting_bottom(self, rect))
 
-        def restore_footer(self) -> None:
-            self.picker_owner = None
-            self.picker_base_width = None
-            self.picker_min_height = None
-            self.picker_saw_shrink = False
-            footer_host.setVisible(True)
-
-    dlg = _SettingsDialog(parent) if native_picker else QDialog(parent)
+    dlg = QDialog(parent)
     dlg.setWindowTitle("Kioku Fastbar Settings")
     dlg.setMinimumWidth(0)
     dlg.resize(*compute_bounded_dialog_size(avail_w, avail_h))
 
-    outer = QVBoxLayout(dlg)
+    outer = _KiokuRestingBottomLayout(dlg) if native_picker else QVBoxLayout(dlg)
     outer.setContentsMargins(COMPACT_MARGIN_PT, COMPACT_MARGIN_PT, COMPACT_MARGIN_PT, COMPACT_MARGIN_PT)
     outer.setSpacing(ROW_SPACING_PT)
 
@@ -485,64 +512,8 @@ def open_settings_dialog(
     footer.addWidget(cancel_btn, 1, 1)
     outer.addWidget(footer_host)
 
-    def _dialog_size() -> tuple[int, int]:
-        width = dlg.width
-        height = dlg.height
-        return (
-            int(width() if callable(width) else width),
-            int(height() if callable(height) else height),
-        )
-
-    def _restore_if_picker_owner(combo: Any) -> None:
-        if dlg.picker_owner is combo:
-            dlg.restore_footer()
-
-    def _arm_native_picker(combo: Any) -> None:
-        width, height = _dialog_size()
-        owner = dlg.picker_owner
-        if owner is not None:
-            same_width = dlg.picker_base_width is None or width == dlg.picker_base_width
-            rebounded = (
-                dlg.picker_saw_shrink
-                and dlg.picker_min_height is not None
-                and height > dlg.picker_min_height
-            )
-            still_shrunk = (
-                dlg.picker_saw_shrink
-                and dlg.picker_min_height is not None
-                and height <= dlg.picker_min_height
-            )
-            if owner is combo and same_width and not rebounded:
-                return
-            if owner is not combo and same_width and still_shrunk and not footer_host.isVisible():
-                # Keep the footer hidden while the dialog is still picker-shrunk.
-                dlg.picker_owner = combo
-                return
-            # Recover from a missed rebound/rotation, or start a fresh picker.
-            dlg.restore_footer()
-        dlg.picker_owner = combo
-        dlg.picker_base_width = width
-        dlg.picker_min_height = height
-        dlg.picker_saw_shrink = False
-
-    class _PickerComboBox(QComboBox):
-        def showPopup(self) -> None:
-            # Keep the footer visible; an unchanged native sheet covers it in place.
-            _arm_native_picker(self)
-            super().showPopup()
-
-        def hidePopup(self) -> None:
-            super().hidePopup()
-            _restore_if_picker_owner(self)
-
     def _new_combo(parent: Any) -> Any:
-        combo = _PickerComboBox(parent) if native_picker else QComboBox(parent)
-        if native_picker:
-            combo.currentIndexChanged.connect(lambda _i, c=combo: _restore_if_picker_owner(c))
-            activated = getattr(combo, "activated", None)
-            if activated is not None:
-                activated.connect(lambda _i, c=combo: _restore_if_picker_owner(c))
-        return _configure_combo(combo)
+        return _configure_combo(QComboBox(parent))
 
     def _make_order_move_button(text: str, accessible_name: str, parent: Any) -> Any:
         btn = QPushButton(text, parent)
@@ -572,9 +543,6 @@ def open_settings_dialog(
         width_hint_label.setStyleSheet("color: #b26a00; padding: 4px;" if hint else "")
 
     def _refresh_ui(focus_key: str = "") -> None:
-        if native_picker and dlg.picker_owner is not None:
-            # Rebuilding content destroys the combo that opened the picker.
-            dlg.restore_footer()
         ro = ctrl.is_read_only
         editable = ctrl.is_editable
         if ro:

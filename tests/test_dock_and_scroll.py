@@ -1828,6 +1828,7 @@ class TestQtFeedback(unittest.TestCase):
         if not importlib.util.find_spec("aqt") or not importlib.util.find_spec("PyQt6"):
             raise unittest.SkipTest("requires Desktop Anki with PyQt6")
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        import aqt.qt  # QtWebEngine must load before QApplication exists.
         from PyQt6.QtCore import QEvent, QPoint, QPointF, QTimer, Qt
         from PyQt6.QtGui import QIcon, QInputDevice, QMouseEvent, QPointingDevice
         from PyQt6.QtTest import QTest
@@ -2415,6 +2416,94 @@ class TestQtFeedback(unittest.TestCase):
         self.assertTrue(table_pane.isVisible() and editor_pane.isVisible())
         self.assertGreater(splitter.sizes()[1], 0)
         self.assertGreater(editor_pane.height(), 0)
+
+    def test_kioku_wheel_keeps_settings_actions_pinned_behind_overlay(self):
+        import sys
+        import tempfile
+        import types
+        from pathlib import Path
+        from unittest.mock import patch
+        from PyQt6.QtCore import QRect
+        from PyQt6.QtWidgets import QComboBox, QDialog, QPushButton, QWidget
+        from src.config import PACKAGE_ID, default_config
+        from src.settings_dialog import open_settings_dialog
+        from tests.test_settings_state import _FakeAddonManager, _write_meta
+
+        labels = ("Apply", "Save", "Reload", "Cancel")
+        overlap = {"px": 0}
+        kioku, windows = types.ModuleType("kioku"), types.ModuleType("kioku.windows")
+        windows.keyboard_overlap = lambda _w: overlap["px"]
+        kioku.windows = windows
+
+        def host(dlg, px):
+            overlap["px"] = px
+            bottom = 34 if px == 0 else px
+            dlg.resize(390, 844)
+            dlg.setContentsMargins(0, 92, 0, bottom)
+            dlg.layout().activate()
+            self.app.processEvents()
+            m = dlg.contentsMargins()
+            self.assertEqual((dlg.width(), dlg.height(), m.top(), m.bottom()), (390, 844, 92, bottom))
+
+        def actions(dlg):
+            found = {b.text(): b for b in dlg.findChildren(QPushButton) if b.text() in labels}
+            self.assertEqual(set(found), set(labels))
+            return found
+
+        def box(btn):
+            return QRect(btn.mapToGlobal(btn.rect().topLeft()), btn.size())
+
+        def mode_combo(dlg):
+            return next(c for c in dlg.findChildren(QComboBox)
+                        if [c.itemData(i) for i in range(c.count())] == ["auto", "desktop", "mobile"])
+
+        def assert_pinned(dlg, wheel, pinned, px):
+            host(dlg, px)
+            wheel.setGeometry(0, dlg.height() - px, dlg.width(), px)
+            wheel.setVisible(bool(px))
+            wheel.raise_()
+            for name, btn in actions(dlg).items():
+                self.assertTrue(btn.isVisible() and btn.isEnabled())
+                self.assertEqual(box(btn), pinned[name])
+                if px:
+                    self.assertTrue(box(wheel).contains(box(btn)))
+                self.assertIs(dlg.childAt(btn.mapTo(dlg, btn.rect().center())), wheel if px else btn)
+
+        def exercise(dlg):
+            try:
+                dlg.show()
+                self.app.processEvents()
+                dlg.move(0, 0)
+                host(dlg, 0)
+                pinned = {name: box(btn) for name, btn in actions(dlg).items()}
+                wheel = QWidget(dlg)
+                # Change the selection, repeat a value, then dismiss without selecting.
+                for value in ("desktop", "mobile", "mobile", None):
+                    mode = mode_combo(dlg)
+                    mode.showPopup()
+                    assert_pinned(dlg, wheel, pinned, 264)
+                    if value is not None:
+                        mode.setCurrentIndex(mode.findData(value))
+                        self.assertEqual(mode.currentData(), value)
+                    for px in (310, 264, 0):
+                        assert_pinned(dlg, wheel, pinned, px)
+                    self.assertEqual(mgr.write_calls, [])
+                actions(dlg)["Apply"].click()
+                self.app.processEvents()
+                self.assertEqual(len(mgr.write_calls), 1)
+                self.assertEqual(mgr.write_calls[0][1]["profile_mode"], "mobile")
+            finally:
+                dlg.reject()
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            mgr = _FakeAddonManager(root)
+            with patch.dict(sys.modules, {"kioku": kioku, "kioku.windows": windows}), \
+                    patch.object(QComboBox, "showPopup", lambda _combo: None), \
+                    patch.object(QDialog, "exec", lambda dialog: exercise(dialog) or 0):
+                open_settings_dialog(None, mgr, PACKAGE_ID)
+            self.assertEqual(len(mgr.write_calls), 1)
 
 
 if __name__ == "__main__":
