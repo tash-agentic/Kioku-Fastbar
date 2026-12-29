@@ -41,8 +41,9 @@ from .config import (
     set_profile_mode,
     set_profile_option,
 )
+from .platform import detect_environment
 
-ADDON_VERSION = "3.0.1-beta.3"
+ADDON_VERSION = "3.0.1-beta.4"
 
 # PR 4: Bottom placement and Keyboard Auto-Hide UI controls enabled.
 SHOW_PR4_CONTROLS: bool = True
@@ -57,6 +58,10 @@ ORDER_CARD_MARGIN_PT = 4
 ROW_SPACING_PT = 6
 ORDER_MOVE_BTN_WIDTH_PT = 56
 ORDER_ROW_MIN_COMBO_WIDTH_PT = 120
+ORDER_MOVE_UP_TEXT = "↑"
+ORDER_MOVE_DOWN_TEXT = "↓"
+ORDER_MOVE_UP_ACCESSIBLE_NAME = "Up"
+ORDER_MOVE_DOWN_ACCESSIBLE_NAME = "Down"
 REPLACE_PROTECTED_LABEL = "Replace Protected Config with Clean v2 Defaults..."
 
 
@@ -77,6 +82,12 @@ def compute_bounded_dialog_size(
     else:
         height = min(max_height, 640)
     return (width, height)
+
+
+def uses_native_settings_picker() -> bool:
+    """True when Settings combos open a Kioku/iOS native picker that resizes the dialog."""
+    env = detect_environment()
+    return env.kioku_loaded or env.sys_platform == "ios"
 
 
 def estimate_order_row_min_width_pt() -> int:
@@ -364,6 +375,8 @@ def open_settings_dialog(
         def hitButton(self, point: Any) -> bool:
             return self.rect().contains(point)
 
+    native_picker = uses_native_settings_picker()
+
     def _configure_combo(combo: Any) -> Any:
         combo.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
         combo.setMinimumWidth(0)
@@ -378,7 +391,26 @@ def open_settings_dialog(
         btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         return btn
 
-    dlg = QDialog(parent)
+    class _SettingsDialog(QDialog):
+        picker_base_height: Optional[int] = None
+        picker_saw_shrink = False
+
+        def resizeEvent(self, event: Any) -> None:
+            super().resizeEvent(event)
+            # Native picker cancellation can restore the dialog's size without
+            # a combo value change or a Qt popup dismissal.
+            if self.picker_base_height is not None:
+                if _dialog_height() < self.picker_base_height:
+                    self.picker_saw_shrink = True
+                elif self.picker_saw_shrink:
+                    self.restore_footer()
+
+        def restore_footer(self) -> None:
+            self.picker_base_height = None
+            self.picker_saw_shrink = False
+            footer_host.setVisible(True)
+
+    dlg = _SettingsDialog(parent) if native_picker else QDialog(parent)
     dlg.setWindowTitle("Kioku Fastbar Settings")
     dlg.setMinimumWidth(0)
     dlg.resize(*compute_bounded_dialog_size(avail_w, avail_h))
@@ -423,18 +455,47 @@ def open_settings_dialog(
     width_hint_label = _configure_label(QLabel("", dlg))
     outer.addWidget(width_hint_label)
 
-    footer = QGridLayout()
+    footer_host = QWidget(dlg)
+    footer_host.setMinimumWidth(0)
+    footer = QGridLayout(footer_host)
     footer.setContentsMargins(0, 0, 0, 0)
     footer.setSpacing(ROW_SPACING_PT)
-    apply_btn = _configure_button(QPushButton("Apply", dlg))
-    save_btn = _configure_button(QPushButton("Save", dlg))
-    reload_btn = _configure_button(QPushButton("Reload", dlg))
-    cancel_btn = _configure_button(QPushButton("Cancel", dlg))
+    apply_btn = _configure_button(QPushButton("Apply", footer_host))
+    save_btn = _configure_button(QPushButton("Save", footer_host))
+    reload_btn = _configure_button(QPushButton("Reload", footer_host))
+    cancel_btn = _configure_button(QPushButton("Cancel", footer_host))
     footer.addWidget(apply_btn, 0, 0)
     footer.addWidget(save_btn, 0, 1)
     footer.addWidget(reload_btn, 1, 0)
     footer.addWidget(cancel_btn, 1, 1)
-    outer.addLayout(footer)
+    outer.addWidget(footer_host)
+
+    def _dialog_height() -> int:
+        height = dlg.height
+        return int(height() if callable(height) else height)
+
+    class _PickerComboBox(QComboBox):
+        def showPopup(self) -> None:
+            if dlg.picker_base_height is None:
+                dlg.picker_base_height = _dialog_height()
+                footer_host.setVisible(False)
+            super().showPopup()
+
+        def hidePopup(self) -> None:
+            super().hidePopup()
+            dlg.restore_footer()
+
+    def _new_combo(parent: Any) -> Any:
+        combo = _PickerComboBox(parent) if native_picker else QComboBox(parent)
+        return _configure_combo(combo)
+
+    def _make_order_move_button(text: str, accessible_name: str, parent: Any) -> Any:
+        btn = QPushButton(text, parent)
+        btn.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
+        btn.setFixedWidth(ORDER_MOVE_BTN_WIDTH_PT)
+        btn.setAccessibleName(accessible_name)
+        btn.setToolTip(accessible_name)
+        return btn
 
     def _clear_layout(lay: Any) -> None:
         clear_layout_recursive(lay)
@@ -498,7 +559,7 @@ def open_settings_dialog(
 
         # Global profile mode
         pm_label = _configure_label(QLabel("Global Profile Mode", container))
-        pm_combo = _configure_combo(QComboBox(container))
+        pm_combo = _new_combo(container)
         for val, text in (("auto", "Auto"), ("desktop", "Force Desktop"), ("mobile", "Force Mobile")):
             pm_combo.addItem(text, val)
         pm_combo.setCurrentIndex(max(0, pm_combo.findData(ctrl.draft["profile_mode"])))
@@ -509,7 +570,7 @@ def open_settings_dialog(
 
         # Active edited profile selector (remains active as a view switcher during lock)
         ep_label = _configure_label(QLabel("Edited Profile", container))
-        ep_combo = _configure_combo(QComboBox(container))
+        ep_combo = _new_combo(container)
         ep_combo.addItem("Desktop", "desktop")
         ep_combo.addItem("Mobile", "mobile")
         ep_combo.setCurrentIndex(0 if ctrl.active_profile == "desktop" else 1)
@@ -539,7 +600,7 @@ def open_settings_dialog(
             content.addWidget(cb)
 
         # Density
-        d_combo = _configure_combo(QComboBox(container))
+        d_combo = _new_combo(container)
         for val, text in (("short_labels", "Short Labels"), ("compact", "Compact (Icons Only)"), ("full_labels", "Full Labels")):
             d_combo.addItem(text, val)
         d_combo.setCurrentIndex(max(0, d_combo.findData(prof["density"])))
@@ -549,7 +610,7 @@ def open_settings_dialog(
         content.addWidget(d_combo)
 
         # Size preset
-        s_combo = _configure_combo(QComboBox(container))
+        s_combo = _new_combo(container)
         for val, text in (("small", "Small"), ("medium", "Medium"), ("large", "Large")):
             s_combo.addItem(text, val)
         s_combo.setCurrentIndex(max(0, s_combo.findData(prof["size_preset"])))
@@ -559,7 +620,7 @@ def open_settings_dialog(
         content.addWidget(s_combo)
 
         if SHOW_PR4_CONTROLS:
-            p_combo = _configure_combo(QComboBox(container))
+            p_combo = _new_combo(container)
             p_combo.addItem("Top", "top")
             p_combo.addItem("Bottom", "bottom")
             p_combo.setCurrentIndex(0 if prof["placement"] == "top" else 1)
@@ -580,7 +641,7 @@ def open_settings_dialog(
         content.addWidget(_configure_label(QLabel("Group Display Modes", container)))
         for gid in GROUP_IDS:
             content.addWidget(_configure_label(QLabel(GROUP_SPECS[gid].full_label, container)))
-            gc = _configure_combo(QComboBox(container))
+            gc = _new_combo(container)
             gc.addItem("Grouped Dropdown", "dropdown")
             gc.addItem("Individual Buttons", "individual")
             gc.setCurrentIndex(0 if prof["group_modes"][gid] == "dropdown" else 1)
@@ -627,7 +688,7 @@ def open_settings_dialog(
             controls_row.setContentsMargins(0, 0, 0, 0)
             controls_row.setSpacing(ROW_SPACING_PT)
             if token in ACTION_SPECS:
-                st_combo = _configure_combo(QComboBox(row_card))
+                st_combo = _new_combo(row_card)
                 for st in allowed_item_states(token):
                     st_combo.addItem(_state_label(token, st), st)
                 st_combo.setCurrentIndex(max(0, st_combo.findData(prof["item_states"][token])))
@@ -639,15 +700,11 @@ def open_settings_dialog(
             else:
                 controls_row.addStretch(1)
 
-            up_btn = QPushButton("Up", row_card)
-            up_btn.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
-            up_btn.setFixedWidth(ORDER_MOVE_BTN_WIDTH_PT)
+            up_btn = _make_order_move_button(ORDER_MOVE_UP_TEXT, ORDER_MOVE_UP_ACCESSIBLE_NAME, row_card)
             up_btn.setEnabled(editable and idx > 0)
             up_btn.clicked.connect(lambda _c=False, t=token: (ctrl.move_item(t, "up"), _refresh_ui(f"up:{t}")))
 
-            down_btn = QPushButton("Down", row_card)
-            down_btn.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
-            down_btn.setFixedWidth(ORDER_MOVE_BTN_WIDTH_PT)
+            down_btn = _make_order_move_button(ORDER_MOVE_DOWN_TEXT, ORDER_MOVE_DOWN_ACCESSIBLE_NAME, row_card)
             down_btn.setEnabled(editable and idx < len(order) - 1)
             down_btn.clicked.connect(lambda _c=False, t=token: (ctrl.move_item(t, "down"), _refresh_ui(f"down:{t}")))
             focus_targets[f"up:{token}"] = up_btn if idx else down_btn

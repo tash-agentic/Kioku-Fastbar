@@ -35,6 +35,10 @@ from src.config import (
 )
 from src.settings_dialog import (
     ORDER_MOVE_BTN_WIDTH_PT,
+    ORDER_MOVE_DOWN_ACCESSIBLE_NAME,
+    ORDER_MOVE_DOWN_TEXT,
+    ORDER_MOVE_UP_ACCESSIBLE_NAME,
+    ORDER_MOVE_UP_TEXT,
     PHONE_MIN_WIDTH_PT,
     PREVIEW_MAX_HEIGHT_PT,
     PREVIEW_MAX_WIDTH_PT,
@@ -45,6 +49,7 @@ from src.settings_dialog import (
     compute_bounded_dialog_size,
     estimate_order_row_min_width_pt,
     open_settings_dialog,
+    uses_native_settings_picker,
 )
 
 
@@ -470,6 +475,9 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
         def setVisible(self, val: bool) -> None:
             self.visible = bool(val)
 
+        def isVisible(self) -> bool:
+            return self.visible
+
         def setStyleSheet(self, s: str) -> None:
             self.style = s
 
@@ -508,6 +516,9 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
 
         def reject(self) -> None:
             self.rejected = True
+
+        def resizeEvent(self, _event: Any) -> None:
+            pass
 
         def exec(self) -> bool:
             if self.title == "Replace Protected Config?" and state["preview_exec_hook"] is not None:
@@ -573,6 +584,7 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
             self.currentIndexChanged = _Signal()
             self.size_adjust_policy: Any = None
             self.min_contents_length: int | None = None
+            self.popup_open = False
             state["combos"].append(self)
 
         def addItem(self, text: str, data: Any = None) -> None:
@@ -595,6 +607,12 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
 
         def setMinimumContentsLength(self, n: int) -> None:
             self.min_contents_length = n
+
+        def showPopup(self) -> None:
+            self.popup_open = True
+
+        def hidePopup(self) -> None:
+            self.popup_open = False
 
     class QScrollArea(QWidget):
         def __init__(self, parent: Any = None) -> None:
@@ -850,7 +868,7 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
             _write_meta(root, PACKAGE_ID, {"config": default_config()})
             qt, state = _build_fake_qt_module()
             def exercise(_dlg: Any) -> None:
-                self.assertIn("Kioku Fastbar v3.0.1-beta.3", [label.text for label in state["labels"]])
+                self.assertIn("Kioku Fastbar v3.0.1-beta.4", [label.text for label in state["labels"]])
             state["dialog_exec_hook"] = exercise
             with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
                 open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
@@ -908,7 +926,7 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
                 self.assertEqual(selector().currentData(), "mobile")
                 self.assertTrue(selector().focused)
                 self.assertEqual(bar.value(), 0)
-                for name, before, after in (("Down", 1, 2), ("Up", 2, 1)):
+                for name, before, after in ((ORDER_MOVE_DOWN_TEXT, 1, 2), (ORDER_MOVE_UP_TEXT, 2, 1)):
                     bar.setValue(700)
                     buttons(name)[before].clicked.emit()
                     self.assertTrue(buttons(name)[after].focused)
@@ -1127,6 +1145,124 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
                 open_settings_dialog(None, mgr, PACKAGE_ID)
             self.assertTrue(preview_checked[0])
             self.assertEqual(mgr.write_calls, [])
+
+    def test_order_move_buttons_use_accessible_arrows(self) -> None:
+        self.assertEqual((ORDER_MOVE_UP_TEXT, ORDER_MOVE_DOWN_TEXT), ("↑", "↓"))
+        self.assertEqual((ORDER_MOVE_UP_ACCESSIBLE_NAME, ORDER_MOVE_DOWN_ACCESSIBLE_NAME), ("Up", "Down"))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            qt, state = _build_fake_qt_module()
+
+            def exercise(_dlg: Any) -> None:
+                up_btns = [b for b in state["buttons"] if not b.deleted and b.text == ORDER_MOVE_UP_TEXT]
+                down_btns = [b for b in state["buttons"] if not b.deleted and b.text == ORDER_MOVE_DOWN_TEXT]
+                self.assertGreater(len(up_btns), 1)
+                self.assertEqual(len(up_btns), len(down_btns))
+                self.assertFalse(any(b.text in ("Up", "Down") for b in state["buttons"] if not b.deleted))
+                for btn in up_btns:
+                    self.assertEqual(btn.accessible_name, ORDER_MOVE_UP_ACCESSIBLE_NAME)
+                    self.assertEqual(btn.tool_tip, ORDER_MOVE_UP_ACCESSIBLE_NAME)
+                    self.assertGreaterEqual(btn.min_height, TOUCH_MIN_HEIGHT_PT)
+                    self.assertEqual(btn.fixed_width, ORDER_MOVE_BTN_WIDTH_PT)
+                for btn in down_btns:
+                    self.assertEqual(btn.accessible_name, ORDER_MOVE_DOWN_ACCESSIBLE_NAME)
+                    self.assertEqual(btn.tool_tip, ORDER_MOVE_DOWN_ACCESSIBLE_NAME)
+                    self.assertGreaterEqual(btn.min_height, TOUCH_MIN_HEIGHT_PT)
+                    self.assertEqual(btn.fixed_width, ORDER_MOVE_BTN_WIDTH_PT)
+                self.assertFalse(up_btns[0].enabled)
+                self.assertTrue(up_btns[1].enabled)
+                self.assertTrue(down_btns[0].enabled)
+                self.assertFalse(down_btns[-1].enabled)
+
+            state["dialog_exec_hook"] = exercise
+            with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
+                open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
+
+    def test_native_picker_detection_uses_kioku_or_ios(self) -> None:
+        with patch.dict(sys.modules, {}, clear=False):
+            sys.modules.pop("kioku", None)
+            with patch("src.platform.sys.platform", "win32"):
+                self.assertFalse(uses_native_settings_picker())
+            with patch("src.platform.sys.platform", "ios"):
+                self.assertTrue(uses_native_settings_picker())
+        with patch.dict(sys.modules, {"kioku": types.ModuleType("kioku")}):
+            with patch("src.platform.sys.platform", "win32"):
+                self.assertTrue(uses_native_settings_picker())
+
+    def test_desktop_dropdown_keeps_footer_visible(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            qt, state = _build_fake_qt_module()
+
+            def exercise(_dlg: Any) -> None:
+                footer = next(b.parent for b in state["buttons"] if not b.deleted and b.text == "Apply")
+                combo = next(c for c in state["combos"] if not c.deleted)
+                self.assertTrue(footer.isVisible())
+                combo.showPopup()
+                self.assertTrue(footer.isVisible())
+                combo.hidePopup()
+                self.assertTrue(footer.isVisible())
+
+            state["dialog_exec_hook"] = exercise
+            with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
+                sys.modules.pop("kioku", None)
+                open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
+
+    def test_kioku_picker_hides_footer_and_restores_after_cancel_select_and_reopen(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            qt, state = _build_fake_qt_module(375, 667)
+
+            def _footer() -> Any:
+                return next(b.parent for b in state["buttons"] if not b.deleted and b.text == "Apply")
+
+            def _combo() -> Any:
+                return next(c for c in state["combos"] if not c.deleted)
+
+            def _close_picker_by_resize(dlg: Any) -> None:
+                base_h = dlg.height
+                dlg.resize(dlg.width, base_h - 220)
+                dlg.resizeEvent(None)
+                self.assertFalse(_footer().isVisible())
+                dlg.resize(dlg.width, base_h)
+                dlg.resizeEvent(None)
+                self.assertTrue(_footer().isVisible())
+
+            def exercise(dlg: Any) -> None:
+                footer = _footer()
+                combo = _combo()
+                start_index = combo.idx
+                self.assertTrue(footer.isVisible())
+
+                combo.showPopup()
+                self.assertFalse(footer.isVisible())
+                combo.hidePopup()
+                self.assertTrue(footer.isVisible())
+
+                combo.showPopup()
+                self.assertFalse(footer.isVisible())
+                _close_picker_by_resize(dlg)  # Cancel: no value or focus change.
+                self.assertEqual(combo.idx, start_index)
+
+                combo.showPopup()
+                self.assertFalse(footer.isVisible())
+                combo.setCurrentIndex(combo.idx)  # Re-select the same value.
+                _close_picker_by_resize(dlg)
+                self.assertEqual(combo.idx, start_index)
+
+                combo.showPopup()
+                self.assertFalse(footer.isVisible())
+                combo.setCurrentIndex(start_index + 1)
+                _close_picker_by_resize(dlg)
+                self.assertEqual(combo.idx, start_index + 1)
+
+            state["dialog_exec_hook"] = exercise
+            fake_aqt = types.ModuleType("aqt")
+            with patch.dict(sys.modules, {"aqt": fake_aqt, "aqt.qt": qt, "kioku": types.ModuleType("kioku")}):
+                open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
 
 
 if __name__ == "__main__":
