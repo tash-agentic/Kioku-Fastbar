@@ -1137,6 +1137,9 @@ def resolve_toolbar_slots(
 
     Disabled runtime state NEVER suppresses slot emission.
     Empty groups disappear. All-hidden layouts emit a fallback recovery button.
+    When the More dropdown is present, it is always the last/rightmost slot,
+    even if stored order places pinned actions or other groups after it.
+    Stored profile order is never rewritten.
     """
     raw_order = profile_config.get("order")
     seen_tokens: set[str] = set()
@@ -1166,6 +1169,7 @@ def resolve_toolbar_slots(
     registry_index = {aid: idx for idx, aid in enumerate(ACTION_IDS)}
 
     slots: list[ToolbarSlot] = []
+    more_dropdown = None
     emitted_actions: set[str] = set()
     emitted_groups: set[str] = set()
 
@@ -1202,9 +1206,15 @@ def resolve_toolbar_slots(
                     slots.append(ButtonSlot(action_id=aid))
                     emitted_actions.add(aid)
             else:
-                slots.append(GroupDropdownSlot(group_id=token, member_ids=tuple(collected)))
+                dropdown = GroupDropdownSlot(group_id=token, member_ids=tuple(collected))
+                if token == "group_more":
+                    more_dropdown = dropdown
+                else:
+                    slots.append(dropdown)
                 emitted_actions.update(collected)
 
+    if more_dropdown is not None:
+        slots.append(more_dropdown)
     if not slots and presence_map.get(fallback_action_id, False) is True:
         slots.append(ButtonSlot(action_id=fallback_action_id))
     return slots
