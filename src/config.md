@@ -1,4 +1,4 @@
-# Kioku Fastbar v3.0.1-beta.7 — Configuration Guide
+# Kioku Fastbar v3.0.1-beta.8 — Configuration Guide
 
 > **Modification Notice (2026-12-29):** Kioku Fastbar (`kioku_fastbar`) is a modified fork of upstream *Fastbar with nightmode support* (`46611790`, v2.13). Changes in this release introduce a Qt 6 unified core engine with proxy `QAction`s (zero mutation of shared native actions), `schema_version: 2` Desktop/Mobile profiles, direct `meta.json` protection with revision-checked writes, non-destructive legacy `46611790` migration, native `theme_manager.night_mode` theming, Delete Note lifecycle/focus hardening, full 33-action ribbon with 3-transition View Cycle, touch-friendly `FastbarSettingsDialog`, and bundled license notices. Last modified: **2026-12-29**. Licensed under the **GNU Affero General Public License, version 3 or later** — see bundled `LICENSE__AGPL.txt`.
 
@@ -22,7 +22,7 @@ Open the single-column, touch-friendly scrollable Settings dialog from any entry
 ### Available controls
 
 - **Global Profile Mode**: `Auto` (Mobile on iOS/Android, Kioku, or width `< 600 pt`), `Force Desktop`, or `Force Mobile`.
-- **Edited Profile**: Switch independently between `Desktop` and `Mobile`.
+- **Edited Profile**: Switch between `Desktop` and `Mobile`. Settings reopens on your last selection, including when you close it with Cancel.
 - **Visibility & Appearance**: `Show toolbar by default`, `Density` (`Short Labels`, `Compact`, `Full Labels`), `Size Preset` (`Small`, `Medium`, `Large`), `Selection dimming`, `Confirm before deleting`.
 - **Group Display Modes**: `Grouped Dropdown` or `Individual Buttons` for `Flags`, `Tags`, `Schedule`, `Card`, and `More`.
 - **Toolbar Order & Placement**: Use ↑ and ↓ to move groups and actions. The **More** dropdown always appears at the far right. Its saved position still applies when you choose **Individual Buttons**. Actions in ordinary groups offer 4 states (`Pinned`, `In <Home Group>`, `In More`, `Hidden`); `group_more` actions offer 3 states (`Pinned`, `In More`, `Hidden`).
@@ -36,7 +36,7 @@ The Mobile profile defaults to top placement. This beta is designed to keep the 
 
 ## Protection Tiers, Replacement & Host Failure Boundaries
 
-Every write passes through `src/config.py:save_config(...)`, which reads `meta.json` directly (never `addonManager.getConfig()`), compares the exact immutable file-byte revision captured when the dialog opened, and aborts without writing if `meta.json` changed on disk (including metadata-only edits or changes from a second open Settings dialog).
+Every config write passes through `src/config.py:save_config(...)`, which reads `meta.json` directly (never `addonManager.getConfig()`), compares the exact immutable file-byte revision captured when the dialog opened, and aborts without writing if `meta.json` changed on disk (including metadata-only edits or changes from a second open Settings dialog).
 
 - **Hard-protected** (`unreadable_meta`, `legacy_package_id` under folder `46611790`): Always strictly read-only with no overwrite button. Repair/remove unreadable `meta.json` externally, or install under `kioku_fastbar` to persist settings.
 - **Protected** (`unrecognized_config` including explicit JSON `null`/lists/primitives/strings, `malformed_schema_version`, `future_schema`, `unsupported_older_schema`): Opens read-only (`Save` and `Apply` disabled). For readable protected metadata outside `46611790`, Browser Settings offers a separate **"Replace Protected Config with Clean v2 Defaults..."** button gated behind a default-Cancel confirmation modal bound to the exact inspected revision (single-use token).

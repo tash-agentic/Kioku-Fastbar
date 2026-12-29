@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Single-column touch-friendly FastbarSettingsDialog and headless controller.
 
-Routes every write through ``src/config.py:save_config(...)`` with immutable
+Routes config writes through ``src/config.py:save_config(...)`` with immutable
 revision checking and single-use confirmation for readable protected replacement.
 Zero drag-and-drop; ``>= 44 pt`` rows/controls for touch ergonomics and bounded
 phone-width layouts (``375-430 pt``) with zero horizontal overflow.
@@ -13,6 +13,8 @@ import copy
 import json
 import logging
 import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
@@ -44,7 +46,7 @@ from .config import (
 )
 from .platform import detect_environment
 
-ADDON_VERSION = "3.0.1-beta.7"
+ADDON_VERSION = "3.0.1-beta.8"
 
 # PR 4: Bottom placement and Keyboard Auto-Hide UI controls enabled.
 SHOW_PR4_CONTROLS: bool = True
@@ -218,9 +220,36 @@ class SettingsDialogController:
         self.opened_revision: MetaRevision = self.classification.revision
         self.source_revision: Optional[MetaRevision] = self.classification.source_revision
         self.draft: dict[str, Any] = copy.deepcopy(self.classification.config)
-        self.active_profile: ProfileName = "desktop"
+        self._edited_profile_path = Path(self.opened_revision.meta_path).parent / "user_files" / "edited_profile.txt"
+        self.active_profile = self._read_edited_profile()
         self.last_message: str = ""
         self.last_conflict: bool = False
+
+    def _read_edited_profile(self) -> ProfileName:
+        try:
+            if self._edited_profile_path.read_bytes() == b"mobile":
+                return "mobile"
+        except FileNotFoundError:
+            return "desktop"
+        except OSError as exc:
+            logger.warning("Could not read the last Edited Profile: %s", exc)
+        return "desktop"
+
+    def select_edited_profile(self, profile: Any) -> bool:
+        """Remember a view selection independently of Apply, Save, or Cancel."""
+        if profile not in ("desktop", "mobile") or profile == self.active_profile:
+            return False
+        self.active_profile = profile
+        folder = self._edited_profile_path.parent
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(dir=folder) as staging:
+                candidate = Path(staging) / self._edited_profile_path.name
+                candidate.write_text(profile, encoding="utf-8")
+                candidate.replace(self._edited_profile_path)
+        except OSError as exc:
+            logger.warning("Could not remember the last Edited Profile: %s", exc)
+        return True
 
     @property
     def tier(self) -> ProtectionTier:
@@ -602,8 +631,8 @@ def open_settings_dialog(
         ep_combo.setCurrentIndex(0 if ctrl.active_profile == "desktop" else 1)
 
         def _on_profile_changed(_i: int) -> None:
-            ctrl.active_profile = str(ep_combo.currentData())  # type: ignore[assignment]
-            _refresh_ui("profile")
+            if ctrl.select_edited_profile(ep_combo.currentData()):
+                _refresh_ui("profile")
 
         ep_combo.currentIndexChanged.connect(_on_profile_changed)
         content.addWidget(ep_label)

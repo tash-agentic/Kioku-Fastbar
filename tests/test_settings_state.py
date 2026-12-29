@@ -949,13 +949,58 @@ class TestPostWriteConflictAndEditLocks(unittest.TestCase):
 
 
 class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
+    def test_edited_profile_is_restored_after_save_and_cancel(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            meta = _write_meta(root, PACKAGE_ID, {"config": set_profile_mode(default_config(), "mobile")})
+            mgr = _FakeAddonManager(root)
+
+            def open_dialog(expected: str, select: str, buttons: list[str]) -> bool:
+                qt, state = _build_fake_qt_module(390, 844)
+
+                def edited_profile() -> Any:
+                    return next(
+                        c for c in state["combos"]
+                        if not c.deleted and [v for _, v in c.items] == ["desktop", "mobile"]
+                    )
+
+                def exercise(_dlg: Any) -> None:
+                    bar = types.SimpleNamespace(value=lambda: 0, setValue=lambda _value: None)
+                    state["scrolls"][0].verticalScrollBar = lambda: bar
+                    combo = edited_profile()
+                    self.assertEqual(combo.currentData(), expected)
+                    density = next(
+                        c for c in state["combos"] if [v for _, v in c.items] == ["short_labels", "compact", "full_labels"]
+                    )
+                    self.assertEqual(density.currentData(), "short_labels" if expected == "mobile" else "full_labels")
+                    if select != expected:
+                        index = combo.findData(select)
+                        combo.setCurrentIndex(index)
+                        combo.currentIndexChanged.emit(index)
+                    for label in buttons:
+                        self.assertEqual(edited_profile().currentData(), select)
+                        next(b for b in state["buttons"] if not b.deleted and b.text == label).clicked.emit()
+
+                state["dialog_exec_hook"] = exercise
+                with patch.dict(sys.modules, _kioku_modules(qt, {"pt": 0})):
+                    return open_settings_dialog(None, mgr, PACKAGE_ID)
+
+            self.assertTrue(open_dialog("desktop", "mobile", ["Apply", "Save"]))
+            self.assertEqual(len(mgr.write_calls), 2)
+            saved_meta = meta.read_bytes()
+            self.assertFalse(open_dialog("mobile", "desktop", ["Reload", "Cancel"]))
+            self.assertFalse(open_dialog("desktop", "desktop", ["Cancel"]))
+            self.assertEqual(len(mgr.write_calls), 2)
+            self.assertEqual(meta.read_bytes(), saved_meta)
+            self.assertEqual(_saved_config(root)["profile_mode"], "mobile")
+
     def test_version_is_visible_in_settings(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             _write_meta(root, PACKAGE_ID, {"config": default_config()})
             qt, state = _build_fake_qt_module()
             def exercise(_dlg: Any) -> None:
-                self.assertIn("Kioku Fastbar v3.0.1-beta.7", [label.text for label in state["labels"]])
+                self.assertIn("Kioku Fastbar v3.0.1-beta.8", [label.text for label in state["labels"]])
             state["dialog_exec_hook"] = exercise
             with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
                 open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
