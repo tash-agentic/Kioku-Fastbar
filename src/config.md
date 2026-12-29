@@ -1,4 +1,4 @@
-# Kioku Fastbar v3.0.1-beta.9 — Configuration Guide
+# Kioku Fastbar v3.0.1-beta.10 — Configuration Guide
 
 > **Modification Notice (2026-12-29):** Kioku Fastbar (`kioku_fastbar`) is a modified fork of upstream *Fastbar with nightmode support* (`46611790`, v2.13). Changes in this release introduce a Qt 6 unified core engine with proxy `QAction`s (zero mutation of shared native actions), `schema_version: 2` Desktop/Mobile profiles, direct `meta.json` protection with revision-checked writes, non-destructive legacy `46611790` migration, native `theme_manager.night_mode` theming, Delete Note lifecycle/focus hardening, full 33-action ribbon with 3-transition View Cycle, touch-friendly `FastbarSettingsDialog`, and bundled license notices. Last modified: **2026-12-29**. Licensed under the **GNU Affero General Public License, version 3 or later** — see bundled `LICENSE__AGPL.txt`.
 
@@ -18,6 +18,8 @@ Open the single-column, touch-friendly scrollable Settings dialog from any entry
 - **Browser → View → Fastbar Settings...** (always registered while Fastbar is loaded)
 - **More → Fastbar Settings** (when exposed by the active layout)
 - All-hidden toolbar fallback button (`fastbar_settings`)
+
+On Kioku, swipe up or down over the Settings options to scroll.
 
 ### Available controls
 

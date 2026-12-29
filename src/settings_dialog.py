@@ -46,7 +46,7 @@ from .config import (
 )
 from .platform import detect_environment
 
-ADDON_VERSION = "3.0.1-beta.9"
+ADDON_VERSION = "3.0.1-beta.10"
 
 # PR 4: Bottom placement and Keyboard Auto-Hide UI controls enabled.
 SHOW_PR4_CONTROLS: bool = True
@@ -479,6 +479,30 @@ def open_settings_dialog(
 
     native_picker = uses_native_settings_picker()
 
+    class _SwipeComboBox(QComboBox):
+        def __init__(self, parent: Any) -> None:
+            super().__init__(parent)
+            self._tap_start = None
+
+        def mousePressEvent(self, event: Any) -> None:
+            if event.button() == Qt.MouseButton.LeftButton:
+                # Opening the picker on press would steal a slow swipe from QScroller.
+                self._tap_start = event.position()
+                event.accept()
+            else:
+                super().mousePressEvent(event)
+
+        def mouseReleaseEvent(self, event: Any) -> None:
+            if event.button() != Qt.MouseButton.LeftButton:
+                super().mouseReleaseEvent(event)
+                return
+            start, self._tap_start = self._tap_start, None
+            end = event.position()
+            if (start is not None and self.rect().contains(end.toPoint())
+                    and (end - start).manhattanLength() <= QApplication.startDragDistance()):
+                self.showPopup()
+            event.accept()
+
     def _configure_combo(combo: Any) -> Any:
         combo.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
         combo.setMinimumWidth(0)
@@ -541,6 +565,19 @@ def open_settings_dialog(
     content.setContentsMargins(COMPACT_MARGIN_PT, COMPACT_MARGIN_PT, COMPACT_MARGIN_PT, COMPACT_MARGIN_PT)
     content.setSpacing(ROW_SPACING_PT)
     scroll.setWidget(container)
+    if native_picker:
+        from aqt.qt import QScroller, QScrollerProperties  # type: ignore[import-not-found]
+
+        viewport = scroll.viewport()
+        # Kioku finger drags reach Qt widgets as left-button input.
+        QScroller.grabGesture(viewport, QScroller.ScrollerGestureType.LeftMouseButtonGesture)
+        scroller = QScroller.scroller(viewport)
+        props = scroller.scrollerProperties()
+        props.setScrollMetric(
+            QScrollerProperties.ScrollMetric.HorizontalOvershootPolicy,
+            QScrollerProperties.OvershootPolicy.OvershootAlwaysOff,
+        )
+        scroller.setScrollerProperties(props)
     outer.addWidget(scroll, 1)
 
     width_hint_label = _configure_label(QLabel("", dlg))
@@ -562,7 +599,7 @@ def open_settings_dialog(
     outer.addWidget(footer_host)
 
     def _new_combo(parent: Any) -> Any:
-        return _configure_combo(QComboBox(parent))
+        return _configure_combo(_SwipeComboBox(parent) if native_picker else QComboBox(parent))
 
     def _make_order_move_button(text: str, accessible_name: str, parent: Any) -> Any:
         btn = QPushButton(text, parent)

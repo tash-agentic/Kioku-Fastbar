@@ -763,6 +763,27 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
         def setWidget(self, w: Any) -> None:
             self.content_widget = w
 
+        def viewport(self) -> Any:
+            return self
+
+    class QScroller:
+        ScrollerGestureType = types.SimpleNamespace(LeftMouseButtonGesture=1)
+        grabGesture = staticmethod(lambda _viewport, _gesture: None)
+        scroller = staticmethod(lambda _viewport: QScroller())
+
+        def scrollerProperties(self) -> Any:
+            return QScrollerProperties()
+
+        def setScrollerProperties(self, _props: Any) -> None:
+            pass
+
+    class QScrollerProperties:
+        ScrollMetric = types.SimpleNamespace(HorizontalOvershootPolicy=1)
+        OvershootPolicy = types.SimpleNamespace(OvershootAlwaysOff=1)
+
+        def setScrollMetric(self, _metric: Any, _value: Any) -> None:
+            pass
+
     class QPlainTextEdit(QWidget):
         class LineWrapMode:
             WidgetWidth = "WidgetWidth"
@@ -828,6 +849,8 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
         "QPlainTextEdit": QPlainTextEdit,
         "QPushButton": QPushButton,
         "QScrollArea": QScrollArea,
+        "QScroller": QScroller,
+        "QScrollerProperties": QScrollerProperties,
         "QSizePolicy": QSizePolicy,
         "QVBoxLayout": QVBoxLayout,
         "QWidget": QWidget,
@@ -1071,7 +1094,7 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
             _write_meta(root, PACKAGE_ID, {"config": default_config()})
             qt, state = _build_fake_qt_module()
             def exercise(_dlg: Any) -> None:
-                self.assertIn("Kioku Fastbar v3.0.1-beta.9", [label.text for label in state["labels"]])
+                self.assertIn("Kioku Fastbar v3.0.1-beta.10", [label.text for label in state["labels"]])
             state["dialog_exec_hook"] = exercise
             with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
                 open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
@@ -1561,6 +1584,78 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
                 open_settings_dialog(None, mgr, PACKAGE_ID)
             self.assertEqual(len(mgr.write_calls), 1)
             self.assertEqual(_saved_config(root)["profile_mode"], "desktop")
+
+
+class TestQtSettingsSwipe(unittest.TestCase):
+    def test_kioku_swipe_scrolls_without_activating_settings_controls(self) -> None:
+        import importlib.util
+        import os
+
+        if not importlib.util.find_spec("aqt") or not importlib.util.find_spec("PyQt6"):
+            self.skipTest("requires Desktop Anki with PyQt6")
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from aqt.qt import QApplication, QCheckBox, QComboBox, QDialog, QPoint, QScrollArea, QScroller, Qt
+        from PyQt6.QtTest import QTest
+
+        app = QApplication.instance() or QApplication([])
+        left = Qt.MouseButton.LeftButton
+        opened = []
+
+        def exercise(dialog: Any) -> int:
+            dialog.resize(390, 700)
+            dialog.show()
+            try:
+                app.processEvents()
+                window = dialog.windowHandle()
+                area = dialog.findChild(QScrollArea)
+                scroller = QScroller.scroller(area.viewport())
+                bar = area.verticalScrollBar()
+                combo = area.findChild(QComboBox)
+                checkbox = area.findChild(QCheckBox)
+
+                def swipe(widget: Any, steps: tuple[int, ...], *, hold: bool = False) -> None:
+                    start = widget.mapTo(dialog, widget.rect().center())
+                    self.assertTrue(area.viewport().rect().contains(area.viewport().mapFrom(dialog, start)))
+                    QTest.mousePress(window, left, pos=start)
+                    if hold:
+                        QTest.qWait(350)
+                        self.assertEqual(opened, [])
+                    for dy in steps:
+                        QTest.mouseMove(window, start + QPoint(0, dy))
+                        QTest.qWait(25)
+                    QTest.mouseRelease(window, left, pos=start + QPoint(0, steps[-1]))
+                    scroller.stop()
+
+                # Include a hold long enough for Qt's delayed mouse press to reach the combo.
+                swipe(combo, (-30, -60, -90), hold=True)
+                position_after_swipe = bar.value()
+                self.assertGreater(position_after_swipe, 0)
+                self.assertEqual(opened, [])
+
+                checked = checkbox.isChecked()
+                swipe(checkbox, (30, 60, 90))
+                self.assertLess(bar.value(), position_after_swipe)
+                self.assertEqual(checkbox.isChecked(), checked)
+
+                bar.setValue(0)
+                QTest.mouseClick(window, left, pos=combo.mapTo(dialog, combo.rect().center()))
+                self.assertEqual(opened, [combo])
+                QTest.mouseClick(window, left, pos=checkbox.mapTo(dialog, checkbox.rect().center()))
+                self.assertEqual(checkbox.isChecked(), not checked)
+            finally:
+                dialog.reject()
+            return 0
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            config = set_profile_mode(default_config(), "desktop")
+            _write_meta(root, PACKAGE_ID, {"config": config})
+            manager = _FakeAddonManager(root)
+            with patch.dict(sys.modules, {"kioku": types.ModuleType("kioku")}), \
+                    patch.object(QComboBox, "showPopup", lambda combo: opened.append(combo)), \
+                    patch.object(QDialog, "exec", exercise):
+                open_settings_dialog(None, manager, PACKAGE_ID)
+            self.assertEqual(manager.write_calls, [])
 
 
 if __name__ == "__main__":
