@@ -164,6 +164,74 @@ class TestPureSettingsHelpers(unittest.TestCase):
 
 
 class TestSettingsControllerPersistenceB1(unittest.TestCase):
+    def test_edited_profile_selection_does_not_write_in_protected_dialogs(self) -> None:
+        for addon_id, meta_content in (
+            (LEGACY_PACKAGE_ID, {"config": default_config()}),
+            (PACKAGE_ID, "[broken JSON"),
+            (PACKAGE_ID, {"config": {"schema_version": 50}}),
+        ):
+            with self.subTest(addon_id=addon_id, meta=meta_content), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                meta = _write_meta(root, addon_id, meta_content)
+                original = meta.read_bytes()
+                mgr = _FakeAddonManager(root)
+                ctrl = SettingsDialogController(mgr, addon_id)
+                self.assertTrue(ctrl.is_read_only)
+                self.assertTrue(ctrl.select_edited_profile("mobile"))
+                self.assertEqual(ctrl.active_profile, "mobile")
+                self.assertFalse((meta.parent / "user_files").exists())
+                self.assertEqual(meta.read_bytes(), original)
+                self.assertEqual(mgr.write_calls, [])
+
+    def test_edited_profile_does_not_write_when_live_target_changes(self) -> None:
+        for change in ("package", "folder", "protection"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                _write_meta(root, PACKAGE_ID, {"config": default_config()})
+                mgr = _FakeAddonManager(root)
+                live_id = PACKAGE_ID
+                ctrl = SettingsDialogController(mgr, PACKAGE_ID, resolve_addon_id=lambda: live_id)
+                if change == "package":
+                    live_id = LEGACY_PACKAGE_ID
+                elif change == "folder":
+                    mgr.root = root / "different-root"
+                else:
+                    _write_meta(root, PACKAGE_ID, {"config": {"schema_version": 50}})
+
+                self.assertTrue(ctrl.select_edited_profile("mobile"))
+                self.assertEqual(ctrl.active_profile, "mobile")
+                self.assertEqual(list(root.rglob("user_files")), [])
+                self.assertEqual(mgr.write_calls, [])
+
+    def test_edited_profile_fallbacks_and_force_desktop_independence(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            config = set_profile_mode(default_config(), "desktop")
+            meta = _write_meta(root, PACKAGE_ID, {"config": config})
+            preference = meta.parent / "user_files" / "edited_profile.txt"
+            preference.parent.mkdir()
+            preference.write_bytes(b"\xffbroken")
+            mgr = _FakeAddonManager(root)
+
+            self.assertEqual(SettingsDialogController(mgr, PACKAGE_ID).active_profile, "desktop")
+            with patch.object(Path, "read_bytes", side_effect=PermissionError("unreadable preference")):
+                with self.assertLogs("src.settings_dialog", level="WARNING"):
+                    ctrl = SettingsDialogController(mgr, PACKAGE_ID)
+            self.assertEqual(ctrl.active_profile, "desktop")
+            with patch.object(Path, "replace", side_effect=PermissionError("unwritable preference")):
+                with self.assertLogs("src.settings_dialog", level="WARNING"):
+                    self.assertTrue(ctrl.select_edited_profile("mobile"))
+            self.assertEqual(ctrl.active_profile, "mobile")
+            self.assertEqual(preference.read_bytes(), b"\xffbroken")
+            self.assertEqual(list(preference.parent.iterdir()), [preference])
+
+            new_dialog = SettingsDialogController(mgr, PACKAGE_ID)
+            self.assertTrue(new_dialog.select_edited_profile("mobile"))
+            reopened = SettingsDialogController(mgr, PACKAGE_ID)
+            self.assertEqual(reopened.active_profile, "mobile")
+            self.assertEqual(reopened.draft, config)
+            self.assertEqual(mgr.write_calls, [])
+
     def test_consecutive_apply_succeeds_with_refreshed_revisions(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -199,6 +267,9 @@ class TestSettingsControllerPersistenceB1(unittest.TestCase):
             self.assertTrue(r2.conflict)
             self.assertTrue(d2.last_conflict)
             self.assertEqual(len(mgr.write_calls), 1)
+            self.assertTrue(d2.select_edited_profile("mobile"))
+            self.assertEqual(d2.active_profile, "mobile")
+            self.assertFalse((root / PACKAGE_ID / "user_files").exists())
 
     def test_writable_a_to_b_external_edit_blocks_save_and_apply(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1000,7 +1071,7 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
             _write_meta(root, PACKAGE_ID, {"config": default_config()})
             qt, state = _build_fake_qt_module()
             def exercise(_dlg: Any) -> None:
-                self.assertIn("Kioku Fastbar v3.0.1-beta.8", [label.text for label in state["labels"]])
+                self.assertIn("Kioku Fastbar v3.0.1-beta.9", [label.text for label in state["labels"]])
             state["dialog_exec_hook"] = exercise
             with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
                 open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
