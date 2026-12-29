@@ -2333,6 +2333,89 @@ class TestQtFeedback(unittest.TestCase):
             self.assertEqual(self.hits, [])
             self.assertFalse(owner.isDown())
 
+    def test_view_cycle_real_splitter_collapse_drag_keeps_handle_and_skips_search(self):
+        from types import SimpleNamespace
+        from PyQt6.QtWidgets import QComboBox, QLineEdit, QSplitter, QTableView, QVBoxLayout, QWidget
+        from src.actions import ViewCycleController
+
+        win = self.Window()
+        win.resize(420, 520)
+        root = QWidget()
+        root_layout = QVBoxLayout(root)
+        search = QComboBox()
+        search.setEditable(True)
+        splitter = QSplitter(self.Qt.Orientation.Vertical)
+        splitter.setChildrenCollapsible(False)
+        table_pane, editor_pane = QWidget(), QWidget()
+        table_view, field = QTableView(), QLineEdit()
+        QVBoxLayout(table_pane).addWidget(table_view)
+        QVBoxLayout(editor_pane).addWidget(field)
+        splitter.addWidget(table_pane)
+        splitter.addWidget(editor_pane)
+        root_layout.addWidget(search)
+        root_layout.addWidget(splitter)
+        win.setCentralWidget(root)
+        card = object()
+        win.form = SimpleNamespace(splitter=splitter, tableView=table_view, searchEdit=search)
+        win.singleCard = True
+        win.table = SimpleNamespace(get_current_card=lambda: card, get_single_selected_card=lambda: card)
+        win.editor = SimpleNamespace(note=object())
+        self.addCleanup(win.close)
+        win.show()
+        win.activateWindow()
+        self.app.processEvents()
+        splitter.setSizes([280, 180])
+        field.setFocus()
+        self.app.processEvents()
+        focus_changes = []
+
+        def track_focus(previous, current):
+            focus_changes.append(current)
+
+        self.app.focusChanged.connect(track_focus)
+        self.addCleanup(self.app.focusChanged.disconnect, track_focus)
+
+        def search_focused():
+            line = search.lineEdit()
+            focused = self.app.focusWidget()
+            return search.hasFocus() or line.hasFocus() or focused in (search, line)
+
+        vc = ViewCycleController()
+        self.assertEqual(vc.cycle(win), "table_only")
+        self.app.processEvents()
+        handle = splitter.handle(1)
+        self.assertTrue(handle.isVisible())
+        self.assertGreater(handle.height(), 0)
+        self.assertTrue(editor_pane.isVisible())
+        self.assertEqual(splitter.sizes()[1], 0)
+        self.assertEqual(editor_pane.height(), 0)
+        self.assertFalse(search_focused())
+
+        center = handle.rect().center()
+        left, mods = self.Qt.MouseButton.LeftButton, self.Qt.KeyboardModifier.NoModifier
+        self.Test.mousePress(handle, left, mods, center)
+        self.Test.mouseMove(handle, center + self.Point(0, -90))
+        self.Test.mouseRelease(handle, left, mods, center + self.Point(0, -90))
+        self.app.processEvents()
+        dragged = list(splitter.sizes())
+        self.assertGreater(dragged[1], 0)
+        self.assertGreater(editor_pane.height(), 0)
+        self.assertEqual(vc.reconcile(win), "split")
+        self.assertEqual(list(splitter.sizes()), dragged)
+        self.assertFalse(search_focused())
+
+        for _ in range(3):
+            vc.cycle(win)
+            self.app.processEvents()
+            self.assertFalse(search_focused())
+        self.assertEqual(vc.requested_mode, "split")
+        self.assertNotIn(search, focus_changes)
+        self.assertNotIn(search.lineEdit(), focus_changes)
+        self.assertNotIn(field, focus_changes)
+        self.assertTrue(table_pane.isVisible() and editor_pane.isVisible())
+        self.assertGreater(splitter.sizes()[1], 0)
+        self.assertGreater(editor_pane.height(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

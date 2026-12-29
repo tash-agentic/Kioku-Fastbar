@@ -69,6 +69,7 @@ class _FakePane:
     def __init__(self, visible: bool = True, *, refuse_show: bool = False) -> None:
         self._visible = visible
         self._refuse_show = refuse_show
+        self.set_focus_count = 0
 
     def isVisible(self) -> bool:
         return self._visible
@@ -81,16 +82,50 @@ class _FakePane:
             return
         self._visible = v
 
+    def setFocus(self, *_args: Any) -> None:
+        self.set_focus_count += 1
+
+
+class _FakeSearchEdit:
+    def __init__(self) -> None:
+        self.set_focus_count = 0
+
+    def setFocus(self, *_args: Any) -> None:
+        self.set_focus_count += 1
+
 
 class _FakeSplitter:
     def __init__(self, t: _FakePane, e: _FakePane) -> None:
         self._panes = [t, e]
+        self._sizes = [400, 200]
+        self._children_collapsible = False  # Anki 26.11 default
+        self._collapsible = [False, False]
 
     def count(self) -> int:
         return len(self._panes)
 
     def widget(self, idx: int) -> _FakePane:
         return self._panes[idx]
+
+    def sizes(self) -> list[int]:
+        return list(self._sizes)
+
+    def setSizes(self, sizes: list[int]) -> None:
+        values = [int(v) for v in sizes]
+        if not self._collapsible[1] and len(values) >= 2 and values[1] <= 0:
+            values[1] = max(self._sizes[1], 1)
+            values[0] = max(sum(self._sizes) - values[1], 1)
+        self._sizes = values
+
+    def childrenCollapsible(self) -> bool:
+        return self._children_collapsible
+
+    def isCollapsible(self, index: int) -> bool:
+        # Qt 6.11.2 reports True even when Anki disabled child collapsing.
+        return True
+
+    def setCollapsible(self, index: int, collapsible: bool) -> None:
+        self._collapsible[index] = bool(collapsible)
 
 
 class _FakeTable:
@@ -159,6 +194,8 @@ class _FakeBrowser:
         self.table_pane = _FakePane(True)
         self.editor_pane = _FakePane(single_card, refuse_show=refuse_editor_show)
         self.form.splitter = _FakeSplitter(self.table_pane, self.editor_pane)
+        self.form.searchEdit = _FakeSearchEdit()
+        self.form.tableView = _FakePane(True)
         card = object() if n_sel > 0 else None
         self.current_card = card
         self.singleCard = single_card
@@ -340,26 +377,49 @@ class TestFlagsPreviewAndViewCycleB4(unittest.TestCase):
             b = _FakeBrowser(editor=editor, single_card=True, n_sel=1)
             vc = ViewCycleController()
 
-            # Split -> Table Only
+            # Split -> collapsed editor: pane stays visible at size 0 so the handle can be dragged.
+            self.assertFalse(b.form.splitter.childrenCollapsible())
+            self.assertTrue(b.form.splitter.isCollapsible(1))
             self.assertEqual(vc.cycle(b), "table_only")
             self.assertTrue(b.table_pane.isVisible())
-            self.assertFalse(b.editor_pane.isVisible())
+            self.assertTrue(b.editor_pane.isVisible())
+            self.assertEqual(b.form.splitter.sizes()[1], 0)
+            self.assertTrue(b.form.splitter._collapsible[1])
+            self.assertGreater(b.form.tableView.set_focus_count, 0)
+            self.assertEqual(b.form.searchEdit.set_focus_count, 0)
+            self.assertEqual(b.editor_pane.set_focus_count, 0)
 
-            # Selection change unhides editor_pane per browser.py:649 -> reconcile keeps Table Only!
+            # Host unhide keeps collapsed editor; reconcile does not steal focus.
+            table_focus = b.form.tableView.set_focus_count
             b.editor_pane.setVisible(True)
             self.assertEqual(vc.reconcile(b), "table_only")
-            self.assertFalse(b.editor_pane.isVisible())
+            self.assertTrue(b.editor_pane.isVisible())
+            self.assertEqual(b.form.splitter.sizes()[1], 0)
+            self.assertEqual(b.form.tableView.set_focus_count, table_focus)
+            self.assertEqual(b.form.searchEdit.set_focus_count, 0)
 
-            # Table Only -> Editor Only works even while editor_pane is currently hidden!
+            # Manual drag after refresh reopens the editor; later reconcile keeps those sizes.
+            b.form.splitter.setSizes([280, 320])
+            self.assertEqual(vc.reconcile(b), "split")
+            self.assertEqual(b.form.splitter.sizes(), [280, 320])
+            self.assertFalse(b.form.splitter.childrenCollapsible())
+            self.assertFalse(b.form.splitter._collapsible[1])
+
+            # Re-enter collapsed mode, then open Editor Only with a usable editor size.
+            self.assertEqual(vc.cycle(b), "table_only")
             self.assertTrue(has_valid_editor_content(b))
             self.assertEqual(vc.cycle(b), "editor_only")
             self.assertTrue(b.editor_pane.isVisible())
             self.assertFalse(b.table_pane.isVisible())
+            self.assertGreater(b.form.splitter.sizes()[1], 0)
+            self.assertGreater(b.editor_pane.set_focus_count, 0)
+            self.assertEqual(b.form.searchEdit.set_focus_count, 0)
 
-            # Explicit Editor Only -> Split transition
+            # Explicit Editor Only -> Split restores the last usable split sizes.
             self.assertEqual(vc.cycle(b), "split")
             self.assertTrue(b.table_pane.isVisible())
             self.assertTrue(b.editor_pane.isVisible())
+            self.assertEqual(b.form.splitter.sizes(), [280, 320])
 
             # Return to Editor Only to verify B4 host event order
             vc.requested_mode = "editor_only"
@@ -938,7 +998,9 @@ class TestConfirmedDeleteLayout(unittest.TestCase):
                 self.assertEqual(requests, [(mode, True)])
                 self.assertEqual(ctrl.view_cycle.requested_mode, mode)
                 self.assertTrue(browser.table_pane.isVisible())
-                self.assertEqual(browser.editor_pane.isVisible(), mode == "split")
+                self.assertTrue(browser.editor_pane.isVisible())
+                if mode == "table_only":
+                    self.assertEqual(browser.form.splitter.sizes()[1], 0)
 
 
 class TestFlagLabelsRealHooksAndOverflowQSS(unittest.TestCase):
