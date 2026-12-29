@@ -43,7 +43,7 @@ from .config import (
 )
 from .platform import detect_environment
 
-ADDON_VERSION = "3.0.1-beta.5"
+ADDON_VERSION = "3.0.1-beta.6"
 
 # PR 4: Bottom placement and Keyboard Auto-Hide UI controls enabled.
 SHOW_PR4_CONTROLS: bool = True
@@ -399,18 +399,23 @@ def open_settings_dialog(
 
         def resizeEvent(self, event: Any) -> None:
             super().resizeEvent(event)
-            # Native picker cancellation can restore or rotate the dialog without
-            # a combo value change or a Qt popup dismissal.
+            # Native sheets can leave the dialog size unchanged; only a same-width
+            # shrink should hide the footer so it cannot jump above the picker.
             if self.picker_owner is None:
                 return
             width, height = _dialog_size()
             if self.picker_base_width is not None and width != self.picker_base_width:
                 self.restore_footer()
                 return
-            if self.picker_min_height is None or height < self.picker_min_height:
+            if self.picker_min_height is not None and height < self.picker_min_height:
                 self.picker_min_height = height
                 self.picker_saw_shrink = True
-            elif self.picker_saw_shrink and height > self.picker_min_height:
+                footer_host.setVisible(False)
+            elif (
+                self.picker_saw_shrink
+                and self.picker_min_height is not None
+                and height > self.picker_min_height
+            ):
                 self.restore_footer()
 
         def restore_footer(self) -> None:
@@ -488,22 +493,55 @@ def open_settings_dialog(
             int(height() if callable(height) else height),
         )
 
+    def _restore_if_picker_owner(combo: Any) -> None:
+        if dlg.picker_owner is combo:
+            dlg.restore_footer()
+
+    def _arm_native_picker(combo: Any) -> None:
+        width, height = _dialog_size()
+        owner = dlg.picker_owner
+        if owner is not None:
+            same_width = dlg.picker_base_width is None or width == dlg.picker_base_width
+            rebounded = (
+                dlg.picker_saw_shrink
+                and dlg.picker_min_height is not None
+                and height > dlg.picker_min_height
+            )
+            still_shrunk = (
+                dlg.picker_saw_shrink
+                and dlg.picker_min_height is not None
+                and height <= dlg.picker_min_height
+            )
+            if owner is combo and same_width and not rebounded:
+                return
+            if owner is not combo and same_width and still_shrunk and not footer_host.isVisible():
+                # Keep the footer hidden while the dialog is still picker-shrunk.
+                dlg.picker_owner = combo
+                return
+            # Recover from a missed rebound/rotation, or start a fresh picker.
+            dlg.restore_footer()
+        dlg.picker_owner = combo
+        dlg.picker_base_width = width
+        dlg.picker_min_height = height
+        dlg.picker_saw_shrink = False
+
     class _PickerComboBox(QComboBox):
         def showPopup(self) -> None:
-            if dlg.picker_owner is not self:
-                dlg.picker_owner = self
-                dlg.picker_base_width, dlg.picker_min_height = _dialog_size()
-                dlg.picker_saw_shrink = False
-                footer_host.setVisible(False)
+            # Keep the footer visible; an unchanged native sheet covers it in place.
+            _arm_native_picker(self)
             super().showPopup()
 
         def hidePopup(self) -> None:
             super().hidePopup()
-            if dlg.picker_owner is self:
-                dlg.restore_footer()
+            _restore_if_picker_owner(self)
 
     def _new_combo(parent: Any) -> Any:
         combo = _PickerComboBox(parent) if native_picker else QComboBox(parent)
+        if native_picker:
+            combo.currentIndexChanged.connect(lambda _i, c=combo: _restore_if_picker_owner(c))
+            activated = getattr(combo, "activated", None)
+            if activated is not None:
+                activated.connect(lambda _i, c=combo: _restore_if_picker_owner(c))
         return _configure_combo(combo)
 
     def _make_order_move_button(text: str, accessible_name: str, parent: Any) -> Any:
