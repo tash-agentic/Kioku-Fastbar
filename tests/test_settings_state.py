@@ -35,6 +35,10 @@ from src.config import (
 )
 from src.settings_dialog import (
     ORDER_MOVE_BTN_WIDTH_PT,
+    ORDER_MOVE_DOWN_ACCESSIBLE_NAME,
+    ORDER_MOVE_DOWN_TEXT,
+    ORDER_MOVE_UP_ACCESSIBLE_NAME,
+    ORDER_MOVE_UP_TEXT,
     PHONE_MIN_WIDTH_PT,
     PREVIEW_MAX_HEIGHT_PT,
     PREVIEW_MAX_WIDTH_PT,
@@ -45,6 +49,7 @@ from src.settings_dialog import (
     compute_bounded_dialog_size,
     estimate_order_row_min_width_pt,
     open_settings_dialog,
+    uses_native_settings_picker,
 )
 
 
@@ -64,6 +69,11 @@ class _FakeAddonManager:
         existing = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
         existing["config"] = config
         meta_path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+
+
+def _saved_config(root: Path, addon_id: str = PACKAGE_ID) -> dict[str, Any]:
+    meta = json.loads((root / addon_id / "meta.json").read_text(encoding="utf-8"))
+    return meta["config"]
 
 
 def _write_meta(root: Path, addon_id: str, obj: Any) -> Path:
@@ -357,6 +367,31 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
             for slot in list(self._slots):
                 slot(*args)
 
+    class QRect:
+        def __init__(self, x: Any = 0, y: int = 0, w: int = 0, h: int = 0) -> None:
+            if isinstance(x, QRect):
+                self._x, self._y, self._w, self._h = x._x, x._y, x._w, x._h
+            else:
+                self._x, self._y, self._w, self._h = int(x), int(y), int(w), int(h)
+
+        def x(self) -> int:
+            return self._x
+
+        def y(self) -> int:
+            return self._y
+
+        def width(self) -> int:
+            return self._w
+
+        def height(self) -> int:
+            return self._h
+
+        def bottom(self) -> int:
+            return self._y + self._h - 1
+
+        def adjusted(self, dx1: int, dy1: int, dx2: int, dy2: int) -> QRect:
+            return QRect(self._x + dx1, self._y + dy1, self._w - dx1 + dx2, self._h - dy1 + dy2)
+
     class _LayoutItem:
         def __init__(self, widget: Any = None, layout: Any = None) -> None:
             self._widget = widget
@@ -374,8 +409,18 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
             self.items: list[_LayoutItem] = []
             self.margins: tuple[int, int, int, int] = (0, 0, 0, 0)
             self.spacing: int = 0
+            self._geometry = QRect()
             if parent is not None and hasattr(parent, "_set_layout"):
                 parent._set_layout(self)
+
+        def parentWidget(self) -> Any:
+            return self.parent
+
+        def geometry(self) -> QRect:
+            return QRect(self._geometry)
+
+        def setGeometry(self, rect: Any) -> None:
+            self._geometry = QRect(rect)
 
         def setContentsMargins(self, l: int, t: int, r: int, b: int) -> None:
             self.margins = (l, t, r, b)
@@ -429,6 +474,7 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
             self.size_policy: Any = None
             self.focused: bool = False
             self.deleted: bool = False
+            self.contents_margins: tuple[int, int, int, int] = (0, 0, 0, 0)
 
         def _set_layout(self, lay: Any) -> None:
             self.layout_obj = lay
@@ -438,6 +484,23 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
 
         def setParent(self, p: Any) -> None:
             self.parent = p
+
+        def contentsRect(self) -> QRect:
+            left, top, right, bottom = self.contents_margins
+            return QRect(
+                left,
+                top,
+                max(0, int(self.width or 0) - left - right),
+                max(0, int(self.height or 0) - top - bottom),
+            )
+
+        def setContentsMargins(self, l: int, t: int, r: int, b: int) -> None:
+            self.contents_margins = (l, t, r, b)
+            self._relayout()
+
+        def _relayout(self) -> None:
+            if self.layout_obj is not None and self.width and self.height:
+                self.layout_obj.setGeometry(self.contentsRect())
 
         def deleteLater(self) -> None:
             if self.deleted:
@@ -460,6 +523,7 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
         def resize(self, w: int, h: int) -> None:
             self.width = w
             self.height = h
+            self._relayout()
 
         def setEnabled(self, val: bool) -> None:
             self.enabled = bool(val)
@@ -469,6 +533,9 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
 
         def setVisible(self, val: bool) -> None:
             self.visible = bool(val)
+
+        def isVisible(self) -> bool:
+            return self.visible
 
         def setStyleSheet(self, s: str) -> None:
             self.style = s
@@ -509,7 +576,11 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
         def reject(self) -> None:
             self.rejected = True
 
+        def resizeEvent(self, _event: Any) -> None:
+            pass
+
         def exec(self) -> bool:
+            self._relayout()
             if self.title == "Replace Protected Config?" and state["preview_exec_hook"] is not None:
                 state["preview_exec_hook"](self)
             elif self.title == "Kioku Fastbar Settings" and state["dialog_exec_hook"] is not None:
@@ -571,8 +642,10 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
             self.items: list[tuple[str, Any]] = []
             self.idx = 0
             self.currentIndexChanged = _Signal()
+            self.activated = _Signal()
             self.size_adjust_policy: Any = None
             self.min_contents_length: int | None = None
+            self.popup_open = False
             state["combos"].append(self)
 
         def addItem(self, text: str, data: Any = None) -> None:
@@ -595,6 +668,12 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
 
         def setMinimumContentsLength(self, n: int) -> None:
             self.min_contents_length = n
+
+        def showPopup(self) -> None:
+            self.popup_open = True
+
+        def hidePopup(self) -> None:
+            self.popup_open = False
 
     class QScrollArea(QWidget):
         def __init__(self, parent: Any = None) -> None:
@@ -685,6 +764,32 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
     }.items():
         setattr(mod, name, obj)
     return mod, state
+
+
+def _kioku_modules(qt: types.ModuleType, overlap: dict[str, int]) -> dict[str, Any]:
+    windows = types.ModuleType("kioku.windows")
+    windows.keyboard_overlap = lambda _w: overlap["pt"]  # type: ignore[attr-defined]
+    return {
+        "aqt": types.ModuleType("aqt"),
+        "aqt.qt": qt,
+        "kioku": types.ModuleType("kioku"),
+        "kioku.windows": windows,
+    }
+
+
+def _apply_kioku_host(dlg: Any, overlap: dict[str, int], pt: int, margins: tuple[int, int, int, int]) -> None:
+    overlap["pt"] = pt
+    dlg.setContentsMargins(*margins)
+
+
+def _outer_insets(dlg: Any) -> tuple[int, int, int, int]:
+    geom = dlg.layout().geometry()
+    return (
+        geom.x(),
+        geom.y(),
+        int(dlg.width) - geom.x() - geom.width(),
+        int(dlg.height) - 1 - geom.bottom(),
+    )
 
 
 class TestPostWriteConflictAndEditLocks(unittest.TestCase):
@@ -850,7 +955,7 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
             _write_meta(root, PACKAGE_ID, {"config": default_config()})
             qt, state = _build_fake_qt_module()
             def exercise(_dlg: Any) -> None:
-                self.assertIn("Kioku Fastbar v3.0.1-beta.3", [label.text for label in state["labels"]])
+                self.assertIn("Kioku Fastbar v3.0.1-beta.7", [label.text for label in state["labels"]])
             state["dialog_exec_hook"] = exercise
             with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
                 open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
@@ -908,7 +1013,7 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
                 self.assertEqual(selector().currentData(), "mobile")
                 self.assertTrue(selector().focused)
                 self.assertEqual(bar.value(), 0)
-                for name, before, after in (("Down", 1, 2), ("Up", 2, 1)):
+                for name, before, after in ((ORDER_MOVE_DOWN_TEXT, 1, 2), (ORDER_MOVE_UP_TEXT, 2, 1)):
                     bar.setValue(700)
                     buttons(name)[before].clicked.emit()
                     self.assertTrue(buttons(name)[after].focused)
@@ -1127,6 +1232,219 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
                 open_settings_dialog(None, mgr, PACKAGE_ID)
             self.assertTrue(preview_checked[0])
             self.assertEqual(mgr.write_calls, [])
+
+    def test_order_move_buttons_use_accessible_arrows(self) -> None:
+        self.assertEqual((ORDER_MOVE_UP_TEXT, ORDER_MOVE_DOWN_TEXT), ("↑", "↓"))
+        self.assertEqual((ORDER_MOVE_UP_ACCESSIBLE_NAME, ORDER_MOVE_DOWN_ACCESSIBLE_NAME), ("Up", "Down"))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            qt, state = _build_fake_qt_module()
+
+            def exercise(_dlg: Any) -> None:
+                up_btns = [b for b in state["buttons"] if not b.deleted and b.text == ORDER_MOVE_UP_TEXT]
+                down_btns = [b for b in state["buttons"] if not b.deleted and b.text == ORDER_MOVE_DOWN_TEXT]
+                self.assertGreater(len(up_btns), 1)
+                self.assertEqual(len(up_btns), len(down_btns))
+                self.assertFalse(any(b.text in ("Up", "Down") for b in state["buttons"] if not b.deleted))
+                for btn in up_btns:
+                    self.assertEqual(btn.accessible_name, ORDER_MOVE_UP_ACCESSIBLE_NAME)
+                    self.assertEqual(btn.tool_tip, ORDER_MOVE_UP_ACCESSIBLE_NAME)
+                    self.assertGreaterEqual(btn.min_height, TOUCH_MIN_HEIGHT_PT)
+                    self.assertEqual(btn.fixed_width, ORDER_MOVE_BTN_WIDTH_PT)
+                for btn in down_btns:
+                    self.assertEqual(btn.accessible_name, ORDER_MOVE_DOWN_ACCESSIBLE_NAME)
+                    self.assertEqual(btn.tool_tip, ORDER_MOVE_DOWN_ACCESSIBLE_NAME)
+                    self.assertGreaterEqual(btn.min_height, TOUCH_MIN_HEIGHT_PT)
+                    self.assertEqual(btn.fixed_width, ORDER_MOVE_BTN_WIDTH_PT)
+                self.assertFalse(up_btns[0].enabled)
+                self.assertTrue(up_btns[1].enabled)
+                self.assertTrue(down_btns[0].enabled)
+                self.assertFalse(down_btns[-1].enabled)
+
+            state["dialog_exec_hook"] = exercise
+            with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
+                open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
+
+    def test_native_picker_detection_uses_kioku_or_ios(self) -> None:
+        with patch.dict(sys.modules, {}, clear=False):
+            sys.modules.pop("kioku", None)
+            with patch("src.platform.sys.platform", "win32"):
+                self.assertFalse(uses_native_settings_picker())
+            with patch("src.platform.sys.platform", "ios"):
+                self.assertTrue(uses_native_settings_picker())
+        with patch.dict(sys.modules, {"kioku": types.ModuleType("kioku")}):
+            with patch("src.platform.sys.platform", "win32"):
+                self.assertTrue(uses_native_settings_picker())
+
+    def test_desktop_resize_reflows_outer_layout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            qt, state = _build_fake_qt_module()
+
+            def exercise(dlg: Any) -> None:
+                footer = next(b.parent for b in state["buttons"] if not b.deleted and b.text == "Apply")
+                combo = next(c for c in state["combos"] if not c.deleted)
+                self.assertEqual(type(combo).__name__, "QComboBox")
+                self.assertTrue(footer.isVisible())
+                before = dlg.layout().geometry()
+                dlg.resize(int(dlg.width), int(dlg.height) - 80)
+                after = dlg.layout().geometry()
+                self.assertEqual((after.x(), after.y(), after.width()), (before.x(), before.y(), before.width()))
+                self.assertEqual(after.height(), before.height() - 80)
+                self.assertTrue(footer.isVisible())
+
+            state["dialog_exec_hook"] = exercise
+            with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
+                sys.modules.pop("kioku", None)
+                sys.modules.pop("kioku.windows", None)
+                open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
+
+    def test_kioku_host_overlap_pins_bottom_and_honors_insets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            qt, state = _build_fake_qt_module(390, 844)
+            overlap = {"pt": 0}
+            rest = (8, 92, 10, 34)
+
+            def exercise(dlg: Any) -> None:
+                dlg.resize(390, 844)
+                _apply_kioku_host(dlg, overlap, 0, rest)
+                self.assertEqual(_outer_insets(dlg), rest)
+                rest_bottom = dlg.layout().geometry().bottom()
+
+                _apply_kioku_host(dlg, overlap, 0, (8, 92, 10, 50))
+                self.assertEqual(_outer_insets(dlg)[3], 50)
+                _apply_kioku_host(dlg, overlap, 0, rest)
+                self.assertEqual(dlg.layout().geometry().bottom(), rest_bottom)
+
+                for pt, bottom in ((264, 264), (310, 310), (264, 264)):
+                    _apply_kioku_host(dlg, overlap, pt, (12, 92, 10, bottom))
+                    self.assertEqual((dlg.width, dlg.height), (390, 844))
+                    self.assertEqual(_outer_insets(dlg), (12, 92, 10, 34))
+                    self.assertEqual(dlg.layout().geometry().bottom(), rest_bottom)
+
+                _apply_kioku_host(dlg, overlap, 0, rest)
+                self.assertEqual(_outer_insets(dlg), rest)
+                dlg.resize(844, 390)
+                landscape = (8, 40, 8, 21)
+                _apply_kioku_host(dlg, overlap, 0, landscape)
+                self.assertEqual(_outer_insets(dlg), landscape)
+
+            state["dialog_exec_hook"] = exercise
+            with patch.dict(sys.modules, _kioku_modules(qt, overlap)):
+                open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
+
+    def test_kioku_without_overlap_api_learns_safe_bottom_and_tracks_rotation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            qt, state = _build_fake_qt_module(390, 844)
+
+            def exercise(dlg: Any) -> None:
+                dlg.resize(390, 844)
+                for bottom in (34, 264, 34):
+                    dlg.setContentsMargins(0, 92, 0, bottom)
+                    self.assertEqual(_outer_insets(dlg), (0, 92, 0, 34))
+                dlg.windowHandle = lambda: types.SimpleNamespace(
+                    safeAreaMargins=lambda: types.SimpleNamespace(bottom=lambda: 21)
+                )
+                dlg.resize(844, 390)
+                dlg.setContentsMargins(47, 44, 47, 110)
+                self.assertEqual(_outer_insets(dlg), (47, 44, 47, 21))
+
+            state["dialog_exec_hook"] = exercise
+            with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt, "kioku": types.ModuleType("kioku")}):
+                sys.modules.pop("kioku.windows", None)
+                open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
+
+    def test_kioku_silent_picker_keeps_actions_rebuild_and_apply(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            mgr = _FakeAddonManager(root)
+            qt, state = _build_fake_qt_module(390, 844)
+            overlap = {"pt": 0}
+            rest = (8, 92, 10, 34)
+
+            def _footer() -> Any:
+                return next(b.parent for b in state["buttons"] if not b.deleted and b.text == "Apply")
+
+            def _button(label: str) -> Any:
+                return next(b for b in state["buttons"] if not b.deleted and b.text == label)
+
+            def _combo(values: list[str]) -> Any:
+                return next(c for c in state["combos"] if not c.deleted and [v for _, v in c.items] == values)
+
+            def _assert_actions() -> None:
+                footer = _footer()
+                self.assertTrue(footer.isVisible())
+                for label in ("Apply", "Save", "Reload", "Cancel"):
+                    btn = _button(label)
+                    self.assertTrue(btn.enabled)
+                    self.assertIs(btn.parent, footer)
+
+            def exercise(dlg: Any) -> None:
+                dlg.resize(390, 844)
+                _apply_kioku_host(dlg, overlap, 0, rest)
+                rest_bottom = dlg.layout().geometry().bottom()
+                mode = _combo(["auto", "desktop", "mobile"])
+                density = _combo(["short_labels", "compact", "full_labels"])
+                start_density = density.currentData()
+                _assert_actions()
+
+                mode.setCurrentIndex(mode.findData("desktop"))
+                mode.currentIndexChanged.emit(mode.idx)
+                _apply_kioku_host(dlg, overlap, 264, (8, 92, 10, 264))
+                self.assertEqual(dlg.layout().geometry().bottom(), rest_bottom)
+                _assert_actions()
+                self.assertEqual(_combo(["auto", "desktop", "mobile"]).currentData(), "desktop")
+
+                density = _combo(["short_labels", "compact", "full_labels"])
+                density.setCurrentIndex(density.idx)
+                _apply_kioku_host(dlg, overlap, 310, (8, 92, 10, 310))
+                self.assertEqual(_combo(["short_labels", "compact", "full_labels"]).currentData(), start_density)
+                self.assertEqual(dlg.layout().geometry().bottom(), rest_bottom)
+
+                next_density = "compact" if start_density != "compact" else "short_labels"
+                density = _combo(["short_labels", "compact", "full_labels"])
+                density.setCurrentIndex(density.findData(next_density))
+                density.currentIndexChanged.emit(density.idx)
+                _apply_kioku_host(dlg, overlap, 0, rest)
+                _assert_actions()
+                self.assertEqual(_combo(["short_labels", "compact", "full_labels"]).currentData(), next_density)
+                self.assertEqual(mgr.write_calls, [])
+
+                _apply_kioku_host(dlg, overlap, 264, (8, 92, 10, 264))
+                scroll = state["scrolls"][0]
+                bar = types.SimpleNamespace(position=0)
+                bar.value = lambda: bar.position
+                bar.setValue = lambda value: setattr(bar, "position", value)
+                scroll.verticalScrollBar = lambda: bar
+                profile = _combo(["desktop", "mobile"])
+                profile.setCurrentIndex(1)
+                profile.currentIndexChanged.emit(1)
+                self.assertTrue(profile.deleted)
+                self.assertEqual(_combo(["desktop", "mobile"]).currentData(), "mobile")
+                self.assertEqual(dlg.layout().geometry().bottom(), rest_bottom)
+                _assert_actions()
+                self.assertEqual(mgr.write_calls, [])
+
+                _apply_kioku_host(dlg, overlap, 0, rest)
+                _button("Apply").clicked.emit()
+                self.assertEqual(len(mgr.write_calls), 1)
+                saved = mgr.write_calls[0][1]
+                self.assertEqual(saved["profile_mode"], "desktop")
+                self.assertEqual(saved["profiles"]["desktop"]["density"], next_density)
+                _assert_actions()
+
+            state["dialog_exec_hook"] = exercise
+            with patch.dict(sys.modules, _kioku_modules(qt, overlap)):
+                open_settings_dialog(None, mgr, PACKAGE_ID)
+            self.assertEqual(len(mgr.write_calls), 1)
+            self.assertEqual(_saved_config(root)["profile_mode"], "desktop")
 
 
 if __name__ == "__main__":

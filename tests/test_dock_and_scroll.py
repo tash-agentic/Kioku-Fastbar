@@ -1828,6 +1828,7 @@ class TestQtFeedback(unittest.TestCase):
         if not importlib.util.find_spec("aqt") or not importlib.util.find_spec("PyQt6"):
             raise unittest.SkipTest("requires Desktop Anki with PyQt6")
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        import aqt.qt  # QtWebEngine must load before QApplication exists.
         from PyQt6.QtCore import QEvent, QPoint, QPointF, QTimer, Qt
         from PyQt6.QtGui import QIcon, QInputDevice, QMouseEvent, QPointingDevice
         from PyQt6.QtTest import QTest
@@ -2332,6 +2333,177 @@ class TestQtFeedback(unittest.TestCase):
             self.assertEqual(observed, [True, False])
             self.assertEqual(self.hits, [])
             self.assertFalse(owner.isDown())
+
+    def test_view_cycle_real_splitter_collapse_drag_keeps_handle_and_skips_search(self):
+        from types import SimpleNamespace
+        from PyQt6.QtWidgets import QComboBox, QLineEdit, QSplitter, QTableView, QVBoxLayout, QWidget
+        from src.actions import ViewCycleController
+
+        win = self.Window()
+        win.resize(420, 520)
+        root = QWidget()
+        root_layout = QVBoxLayout(root)
+        search = QComboBox()
+        search.setEditable(True)
+        splitter = QSplitter(self.Qt.Orientation.Vertical)
+        splitter.setChildrenCollapsible(False)
+        table_pane, editor_pane = QWidget(), QWidget()
+        table_view, field = QTableView(), QLineEdit()
+        QVBoxLayout(table_pane).addWidget(table_view)
+        QVBoxLayout(editor_pane).addWidget(field)
+        splitter.addWidget(table_pane)
+        splitter.addWidget(editor_pane)
+        root_layout.addWidget(search)
+        root_layout.addWidget(splitter)
+        win.setCentralWidget(root)
+        card = object()
+        win.form = SimpleNamespace(splitter=splitter, tableView=table_view, searchEdit=search)
+        win.singleCard = True
+        win.table = SimpleNamespace(get_current_card=lambda: card, get_single_selected_card=lambda: card)
+        win.editor = SimpleNamespace(note=object())
+        self.addCleanup(win.close)
+        win.show()
+        win.activateWindow()
+        self.app.processEvents()
+        splitter.setSizes([280, 180])
+        field.setFocus()
+        self.app.processEvents()
+        focus_changes = []
+
+        def track_focus(previous, current):
+            focus_changes.append(current)
+
+        self.app.focusChanged.connect(track_focus)
+        self.addCleanup(self.app.focusChanged.disconnect, track_focus)
+
+        def search_focused():
+            line = search.lineEdit()
+            focused = self.app.focusWidget()
+            return search.hasFocus() or line.hasFocus() or focused in (search, line)
+
+        vc = ViewCycleController()
+        self.assertEqual(vc.cycle(win), "table_only")
+        self.app.processEvents()
+        handle = splitter.handle(1)
+        self.assertTrue(handle.isVisible())
+        self.assertGreater(handle.height(), 0)
+        self.assertTrue(editor_pane.isVisible())
+        self.assertEqual(splitter.sizes()[1], 0)
+        self.assertEqual(editor_pane.height(), 0)
+        self.assertFalse(search_focused())
+
+        center = handle.rect().center()
+        left, mods = self.Qt.MouseButton.LeftButton, self.Qt.KeyboardModifier.NoModifier
+        self.Test.mousePress(handle, left, mods, center)
+        self.Test.mouseMove(handle, center + self.Point(0, -90))
+        self.Test.mouseRelease(handle, left, mods, center + self.Point(0, -90))
+        self.app.processEvents()
+        dragged = list(splitter.sizes())
+        self.assertGreater(dragged[1], 0)
+        self.assertGreater(editor_pane.height(), 0)
+        self.assertEqual(vc.reconcile(win), "split")
+        self.assertEqual(list(splitter.sizes()), dragged)
+        self.assertFalse(search_focused())
+
+        for _ in range(3):
+            vc.cycle(win)
+            self.app.processEvents()
+            self.assertFalse(search_focused())
+        self.assertEqual(vc.requested_mode, "split")
+        self.assertNotIn(search, focus_changes)
+        self.assertNotIn(search.lineEdit(), focus_changes)
+        self.assertNotIn(field, focus_changes)
+        self.assertTrue(table_pane.isVisible() and editor_pane.isVisible())
+        self.assertGreater(splitter.sizes()[1], 0)
+        self.assertGreater(editor_pane.height(), 0)
+
+    def test_kioku_wheel_keeps_settings_actions_pinned_behind_overlay(self):
+        import sys
+        import tempfile
+        import types
+        from pathlib import Path
+        from unittest.mock import patch
+        from PyQt6.QtCore import QRect
+        from PyQt6.QtWidgets import QComboBox, QDialog, QPushButton, QWidget
+        from src.config import PACKAGE_ID, default_config
+        from src.settings_dialog import open_settings_dialog
+        from tests.test_settings_state import _FakeAddonManager, _write_meta
+
+        labels = ("Apply", "Save", "Reload", "Cancel")
+        overlap = {"px": 0}
+        kioku, windows = types.ModuleType("kioku"), types.ModuleType("kioku.windows")
+        windows.keyboard_overlap = lambda _w: overlap["px"]
+        kioku.windows = windows
+
+        def host(dlg, px):
+            overlap["px"] = px
+            bottom = 34 if px == 0 else px
+            dlg.resize(390, 844)
+            dlg.setContentsMargins(0, 92, 0, bottom)
+            dlg.layout().activate()
+            self.app.processEvents()
+            m = dlg.contentsMargins()
+            self.assertEqual((dlg.width(), dlg.height(), m.top(), m.bottom()), (390, 844, 92, bottom))
+
+        def actions(dlg):
+            found = {b.text(): b for b in dlg.findChildren(QPushButton) if b.text() in labels}
+            self.assertEqual(set(found), set(labels))
+            return found
+
+        def box(btn):
+            return QRect(btn.mapToGlobal(btn.rect().topLeft()), btn.size())
+
+        def mode_combo(dlg):
+            return next(c for c in dlg.findChildren(QComboBox)
+                        if [c.itemData(i) for i in range(c.count())] == ["auto", "desktop", "mobile"])
+
+        def assert_pinned(dlg, wheel, pinned, px):
+            host(dlg, px)
+            wheel.setGeometry(0, dlg.height() - px, dlg.width(), px)
+            wheel.setVisible(bool(px))
+            wheel.raise_()
+            for name, btn in actions(dlg).items():
+                self.assertTrue(btn.isVisible() and btn.isEnabled())
+                self.assertEqual(box(btn), pinned[name])
+                if px:
+                    self.assertTrue(box(wheel).contains(box(btn)))
+                self.assertIs(dlg.childAt(btn.mapTo(dlg, btn.rect().center())), wheel if px else btn)
+
+        def exercise(dlg):
+            try:
+                dlg.show()
+                self.app.processEvents()
+                dlg.move(0, 0)
+                host(dlg, 0)
+                pinned = {name: box(btn) for name, btn in actions(dlg).items()}
+                wheel = QWidget(dlg)
+                # Change the selection, repeat a value, then dismiss without selecting.
+                for value in ("desktop", "mobile", "mobile", None):
+                    mode = mode_combo(dlg)
+                    mode.showPopup()
+                    assert_pinned(dlg, wheel, pinned, 264)
+                    if value is not None:
+                        mode.setCurrentIndex(mode.findData(value))
+                        self.assertEqual(mode.currentData(), value)
+                    for px in (310, 264, 0):
+                        assert_pinned(dlg, wheel, pinned, px)
+                    self.assertEqual(mgr.write_calls, [])
+                actions(dlg)["Apply"].click()
+                self.app.processEvents()
+                self.assertEqual(len(mgr.write_calls), 1)
+                self.assertEqual(mgr.write_calls[0][1]["profile_mode"], "mobile")
+            finally:
+                dlg.reject()
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            mgr = _FakeAddonManager(root)
+            with patch.dict(sys.modules, {"kioku": kioku, "kioku.windows": windows}), \
+                    patch.object(QComboBox, "showPopup", lambda _combo: None), \
+                    patch.object(QDialog, "exec", lambda dialog: exercise(dialog) or 0):
+                open_settings_dialog(None, mgr, PACKAGE_ID)
+            self.assertEqual(len(mgr.write_calls), 1)
 
 
 if __name__ == "__main__":

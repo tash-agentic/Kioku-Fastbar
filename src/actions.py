@@ -478,14 +478,37 @@ def _pane_is_shown(pane: Any, browser: Any) -> bool:
     return bool(pane.isVisible())
 
 
+def _browser_splitter(browser: Any) -> Any:
+    splitter = getattr(getattr(browser, "form", None), "splitter", None)
+    if splitter is None or not hasattr(splitter, "count") or splitter.count() < 2:
+        return None
+    return splitter
+
+
+def _splitter_sizes(splitter: Any) -> list[int]:
+    if splitter is None or not hasattr(splitter, "sizes"):
+        return []
+    return [int(value) for value in splitter.sizes()]
+
+
+def _focus_non_input(widget: Any) -> None:
+    if widget is not None and hasattr(widget, "setFocus"):
+        widget.setFocus()
+
+
 class ViewCycleController:
     """Independent requested-mode tracker and B4 non-blank reconciler.
 
     Transitions: ``split -> table_only -> editor_only -> split``.
+    ``table_only`` collapses editor pane 1 to size 0 and leaves it visible so
+    the native splitter handle stays draggable. Anki 26.11 disables child
+    collapsing, so pane 1 is made collapsible only while that mode is active.
     """
 
     def __init__(self) -> None:
         self._requested_mode: str = "split"
+        self._saved_sizes: Optional[list[int]] = None
+        self._saved_collapsible: Optional[bool] = None
 
     @property
     def requested_mode(self) -> str:
@@ -497,8 +520,8 @@ class ViewCycleController:
             self._requested_mode = mode
 
     def _get_panes(self, browser: Any) -> tuple[Any, Any]:
-        splitter = getattr(getattr(browser, "form", None), "splitter", None)
-        if splitter is None or not hasattr(splitter, "count") or splitter.count() < 2:
+        splitter = _browser_splitter(browser)
+        if splitter is None:
             return None, None
         return splitter.widget(0), splitter.widget(1)
 
@@ -507,20 +530,84 @@ class ViewCycleController:
             table_pane.setVisible(True)
             self._requested_mode = "split"
 
+    def _remember_sizes(self, splitter: Any) -> None:
+        sizes = _splitter_sizes(splitter)
+        if len(sizes) >= 2 and sizes[0] > 0 and sizes[1] > 0:
+            self._saved_sizes = sizes[:2]
+
+    def _apply_sizes(self, splitter: Any, sizes: list[int]) -> None:
+        if splitter is not None and hasattr(splitter, "setSizes"):
+            splitter.setSizes(sizes)
+
+    def _restore_usable_sizes(self, splitter: Any) -> None:
+        sizes = _splitter_sizes(splitter)
+        if self._saved_sizes or len(sizes) < 2 or sizes[1] <= 0:
+            self._apply_sizes(splitter, self._saved_sizes or [1, 1])
+
+    def _enable_editor_collapse(self, splitter: Any) -> None:
+        if splitter is None or not hasattr(splitter, "setCollapsible"):
+            return
+        if self._saved_collapsible is None:
+            # Qt can report isCollapsible(1) as true even when Anki disabled
+            # collapse for the whole splitter. Respect both restrictions.
+            self._saved_collapsible = (
+                (not hasattr(splitter, "childrenCollapsible") or splitter.childrenCollapsible())
+                and hasattr(splitter, "isCollapsible") and splitter.isCollapsible(1)
+            )
+        splitter.setCollapsible(1, True)
+
+    def _restore_editor_collapse(self, splitter: Any) -> None:
+        if self._saved_collapsible is not None:
+            splitter.setCollapsible(1, self._saved_collapsible)
+            self._saved_collapsible = None
+
+    def _editor_reopened(self, browser: Any, editor_pane: Any) -> bool:
+        if self._saved_collapsible is None:
+            return False
+        sizes = _splitter_sizes(_browser_splitter(browser))
+        return _pane_is_shown(editor_pane, browser) and len(sizes) >= 2 and sizes[1] > 0
+
+    def _collapse_editor(self, browser: Any, table_pane: Any, editor_pane: Any) -> None:
+        splitter = _browser_splitter(browser)
+        table_pane.setVisible(True)
+        if not has_valid_editor_content(browser):
+            editor_pane.setVisible(False)
+            return
+        self._remember_sizes(splitter)
+        self._enable_editor_collapse(splitter)
+        editor_pane.setVisible(True)
+        sizes = _splitter_sizes(splitter)
+        total = sum(sizes) if sizes else 1
+        self._apply_sizes(splitter, [max(total, 1), 0])
+
+    def _leave_collapsed(self, browser: Any) -> None:
+        splitter = _browser_splitter(browser)
+        self._restore_usable_sizes(splitter)
+        self._restore_editor_collapse(splitter)
+
+    def _accept_reopened_editor(self, browser: Any) -> None:
+        splitter = _browser_splitter(browser)
+        self._remember_sizes(splitter)
+        self._restore_editor_collapse(splitter)
+        self._requested_mode = "split"
+
     def cycle(self, browser: Any, *, show_tooltip: Optional[Callable[[str], None]] = None) -> str:
         table_pane, editor_pane = self._get_panes(browser)
         if table_pane is None or editor_pane is None:
             return self._requested_mode
 
+        if self._requested_mode == "table_only" and self._editor_reopened(browser, editor_pane):
+            self._accept_reopened_editor(browser)
         if self._requested_mode == "split":
+            _focus_non_input(getattr(browser.form, "tableView", None))
             self._requested_mode = "table_only"
-            table_pane.setVisible(True)
-            editor_pane.setVisible(False)
+            self._collapse_editor(browser, table_pane, editor_pane)
         elif self._requested_mode == "table_only":
             if has_valid_editor_content(browser):
-                # Show & validate editor_pane FIRST before hiding table_pane.
+                self._leave_collapsed(browser)
                 editor_pane.setVisible(True)
                 if has_valid_editor_content(browser) and _pane_is_shown(editor_pane, browser):
+                    _focus_non_input(editor_pane)
                     table_pane.setVisible(False)
                     self._requested_mode = "editor_only"
                 else:
@@ -530,13 +617,15 @@ class ViewCycleController:
             else:
                 self._requested_mode = "split"
                 table_pane.setVisible(True)
+                self._leave_collapsed(browser)
                 editor_pane.setVisible(False)
                 if show_tooltip is not None:
                     show_tooltip("Select a single card to open Editor Only")
-        else:  # editor_only -> split
+        else:
             self._requested_mode = "split"
             table_pane.setVisible(True)
             editor_pane.setVisible(has_valid_editor_content(browser))
+            self._leave_collapsed(browser)
 
         self._ensure_non_blank(browser, table_pane, editor_pane)
         return self._requested_mode
@@ -552,11 +641,18 @@ class ViewCycleController:
                 table_pane.setVisible(True)
         elif self._requested_mode == "table_only":
             table_pane.setVisible(True)
-            editor_pane.setVisible(False)
+            if self._editor_reopened(browser, editor_pane):
+                self._accept_reopened_editor(browser)
+            elif has_valid_editor_content(browser) or _pane_is_shown(editor_pane, browser):
+                self._collapse_editor(browser, table_pane, editor_pane)
         elif self._requested_mode == "editor_only":
             if has_valid_editor_content(browser):
                 editor_pane.setVisible(True)
                 if _pane_is_shown(editor_pane, browser):
+                    splitter = _browser_splitter(browser)
+                    sizes = _splitter_sizes(splitter)
+                    if len(sizes) < 2 or sizes[1] <= 0:
+                        self._restore_usable_sizes(splitter)
                     table_pane.setVisible(False)
                 else:
                     table_pane.setVisible(True)

@@ -13,6 +13,7 @@ from unittest import mock
 
 from src.actions import (
     DeleteCoordinator,
+    ViewCycleController,
     _AppEnvAdapter,
     compute_action_state,
     compute_dropdown_enabled,
@@ -81,12 +82,34 @@ class FakeWidget:
 class FakeSplitter:
     def __init__(self, table_pane: FakeWidget, editor_pane: FakeWidget) -> None:
         self._panes = [table_pane, editor_pane]
+        self._sizes = [360, 240]
+        self._children_collapsible = False
+        self._collapsible = [False, False]
 
     def count(self) -> int:
         return len(self._panes)
 
     def widget(self, idx: int) -> FakeWidget:
         return self._panes[idx]
+
+    def sizes(self) -> list[int]:
+        return list(self._sizes)
+
+    def setSizes(self, sizes: list[int]) -> None:
+        values = [int(v) for v in sizes]
+        if not self._collapsible[1] and len(values) >= 2 and values[1] <= 0:
+            values[1] = max(self._sizes[1], 1)
+            values[0] = max(sum(self._sizes) - values[1], 1)
+        self._sizes = values
+
+    def childrenCollapsible(self) -> bool:
+        return self._children_collapsible
+
+    def isCollapsible(self, index: int) -> bool:
+        return True
+
+    def setCollapsible(self, index: int, collapsible: bool) -> None:
+        self._collapsible[index] = bool(collapsible)
 
 
 class FakeTable:
@@ -176,7 +199,9 @@ class FakeBrowser(BaseBrowser):
         self.table_pane = FakeWidget(visible=True, parent_window=self)
         self.editor_pane = FakeWidget(visible=True, parent_window=self)
         self.form.splitter = FakeSplitter(self.table_pane, self.editor_pane)
-        self.table_view = FakeWidget(visible=True, enabled=True, has_focus=True, parent_window=self)
+        self.form.tableView = FakeWidget(visible=True, enabled=True, has_focus=True, parent_window=self)
+        self.form.searchEdit = FakeWidget(visible=True, parent_window=self)
+        self.table_view = self.form.tableView
         self.table = FakeTable(self.table_view, n_rows=len(nids), n_sel=len(nids), current_card=type("C", (), {"queue": 0})())
         self.editor = editor if editor is not None else FakeClassicEditor(True)
         self._visible = True
@@ -1403,6 +1428,67 @@ class TestFastbarControllerFixes(unittest.TestCase):
             self.assertFalse(tb.isVisible())
 
             ctrl.cleanup()
+
+
+class TestViewCycleCollapsedEditor(unittest.TestCase):
+    def test_cycle_collapses_editor_without_focusing_search(self) -> None:
+        browser = FakeBrowser()
+        browser.singleCard = True
+        browser.editor.note = object()
+        browser.table._n_sel = 1
+        browser.table._current_card = object()
+        vc = ViewCycleController()
+
+        self.assertFalse(browser.form.splitter.childrenCollapsible())
+        self.assertTrue(browser.form.splitter.isCollapsible(1))
+        self.assertEqual(vc.cycle(browser), "table_only")
+        self.assertTrue(browser.editor_pane.isVisible())
+        self.assertEqual(browser.form.splitter.sizes(), [600, 0])
+        self.assertTrue(browser.form.splitter._collapsible[1])
+        self.assertTrue(browser.form.tableView.hasFocus())
+        self.assertFalse(browser.form.searchEdit.hasFocus())
+
+        browser.form.splitter.setSizes([250, 350])
+        self.assertEqual(vc.reconcile(browser), "split")
+        self.assertEqual(browser.form.splitter.sizes(), [250, 350])
+
+        self.assertEqual(vc.cycle(browser), "table_only")
+        self.assertEqual(vc.cycle(browser), "editor_only")
+        self.assertFalse(browser.table_pane.isVisible())
+        self.assertGreater(browser.form.splitter.sizes()[1], 0)
+        self.assertTrue(browser.editor_pane.hasFocus())
+        self.assertFalse(browser.form.searchEdit.hasFocus())
+
+        self.assertEqual(vc.cycle(browser), "split")
+        self.assertEqual(browser.form.splitter.sizes(), [250, 350])
+        self.assertFalse(browser.form.splitter.childrenCollapsible())
+        self.assertFalse(browser.form.splitter._collapsible[1])
+
+    def test_reconcile_does_not_move_focus_and_editor_only_gets_positive_size(self) -> None:
+        browser = FakeBrowser()
+        browser.singleCard = True
+        browser.editor.note = object()
+        browser.table._n_sel = 1
+        vc = ViewCycleController()
+        vc.cycle(browser)
+        browser.form.tableView._has_focus = False
+        browser.form.searchEdit._has_focus = True
+        self.assertEqual(vc.reconcile(browser), "table_only")
+        self.assertTrue(browser.form.searchEdit.hasFocus())
+        self.assertFalse(browser.form.tableView.hasFocus())
+
+        vc.requested_mode = "editor_only"
+        browser.form.splitter.setCollapsible(1, True)
+        browser.form.splitter.setSizes([600, 0])
+        browser.table_pane.setVisible(False)
+        browser.editor_pane.setVisible(True)
+        self.assertEqual(vc.reconcile(browser), "editor_only")
+        self.assertGreater(browser.form.splitter.sizes()[1], 0)
+        self.assertTrue(browser.form.searchEdit.hasFocus())
+
+        browser.form.splitter.setSizes([0, 600])
+        self.assertEqual(vc.reconcile(browser), "editor_only")
+        self.assertEqual(browser.form.splitter.sizes(), [0, 600])
 
 
 if __name__ == "__main__":
