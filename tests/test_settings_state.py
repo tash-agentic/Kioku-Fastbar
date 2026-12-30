@@ -1175,7 +1175,7 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
             _write_meta(root, PACKAGE_ID, {"config": default_config()})
             qt, state = _build_fake_qt_module()
             def exercise(_dlg: Any) -> None:
-                self.assertIn("Kioku Fastbar v3.0.1-beta.13", [label.text for label in state["labels"]])
+                self.assertIn("Kioku Fastbar v3.0.1-beta.14", [label.text for label in state["labels"]])
             state["dialog_exec_hook"] = exercise
             with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
                 open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
@@ -1550,6 +1550,26 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
             state["dialog_exec_hook"] = exercise
             with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
                 open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
+
+    def test_order_button_padding_is_desktop_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            for native in (False, True):
+                qt, state = _build_fake_qt_module()
+                with self.subTest(native=native), patch.dict(
+                    sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}
+                ), patch("src.settings_dialog.uses_native_settings_picker", return_value=native):
+                    open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
+                    for symbol in ("↑", "↓", "…"):
+                        buttons = [b for b in state["buttons"] if b.text == symbol]
+                        self.assertTrue(buttons)
+                        for button in buttons:
+                            if native:
+                                self.assertEqual(button.style, "")
+                            else:
+                                self.assertIn("padding-left: 0px", button.style)
+                                self.assertIn("padding-right: 0px", button.style)
 
     def test_native_picker_detection_uses_kioku_or_ios(self) -> None:
         with patch.dict(sys.modules, {}, clear=False):
