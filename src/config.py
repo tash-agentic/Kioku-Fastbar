@@ -227,7 +227,7 @@ def default_profile(profile_name: ProfileName) -> dict[str, Any]:
         "placement": "top",
         "density": "short_labels" if is_mobile else "full_labels",
         "size_preset": "medium",
-        "keyboard_auto_hide": True if is_mobile else False,
+        "keyboard_auto_hide": False,
         "selection_dimming": True,
         "confirm_delete": True if is_mobile else False,
         "group_modes": {gid: "dropdown" for gid in GROUP_IDS},

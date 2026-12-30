@@ -1,4 +1,4 @@
-# Kioku Fastbar v3.0.1-beta.12 — Configuration Guide
+# Kioku Fastbar v3.0.1-beta.13 — Configuration Guide
 
 > **Modification Notice (2026-12-29):** Kioku Fastbar (`kioku_fastbar`) is a modified fork of upstream *Fastbar with nightmode support* (`46611790`, v2.13). Changes in this release introduce a Qt 6 unified core engine with proxy `QAction`s (zero mutation of shared native actions), `schema_version: 2` Desktop/Mobile profiles, direct `meta.json` protection with revision-checked writes, non-destructive legacy `46611790` migration, native `theme_manager.night_mode` theming, Delete Note lifecycle/focus hardening, full 33-action ribbon with 3-transition View Cycle, touch-friendly `FastbarSettingsDialog`, and bundled license notices. Last modified: **2026-12-29**. Licensed under the **GNU Affero General Public License, version 3 or later** — see bundled `LICENSE__AGPL.txt`.
 
@@ -24,7 +24,7 @@ On Kioku, swipe up or down over the Settings options to scroll.
 ### Available controls
 
 - **Global Profile Mode**: `Auto` (Mobile on iOS/Android, Kioku, or width `< 600 pt`), `Force Desktop`, or `Force Mobile`.
-- **Edited Profile**: Switch between `Desktop` and `Mobile`. When Settings is writable, it remembers your selection even if you close it with Cancel. In a read-only dialog, the selection lasts until you close it.
+- **Edited Profile**: Switch between `Desktop` and `Mobile`. It starts with the automatically detected profile, falling back to `Mobile` before `Desktop`. When Settings is writable, it remembers your selection even if you close it with Cancel. In a read-only dialog, the selection lasts until you close it.
 - **Visibility & Appearance**: `Show toolbar by default`, `Density` (`Short Labels`, `Compact`, `Full Labels`), `Size Preset` (`Small`, `Medium`, `Large`), `Selection dimming`, `Confirm before deleting`.
 - **Group Display Modes**: `Grouped Dropdown` or `Individual Buttons` for `Flags`, `Tags`, `Schedule`, `Card`, and `More`.
 - **Toolbar Order & Placement**: Use ↑ and ↓ to move groups and actions one step. Tap **…** to jump to a numbered position. Enter a number from 1 through the last row and press Enter or tap **Move**. Other rows shift to make room. Apply or Save to keep the change. The **More** dropdown always appears at the far right. Its saved position still applies when you choose **Individual Buttons**. Actions in ordinary groups offer 4 states (`Pinned`, `In <Home Group>`, `In More`, `Hidden`); `group_more` actions offer 3 states (`Pinned`, `In More`, `Hidden`).
@@ -34,7 +34,7 @@ On iPhone, the selection wheel covers the buttons at the bottom of Settings. Clo
 
 Use **View** to cycle between the split view, the card list and the editor without selecting Search. With one card selected, drag the divider up from the bottom of the card list to reopen the editor.
 
-The Mobile profile defaults to top placement. This beta is designed to keep the top toolbar visible when Kioku focuses search automatically during startup. Tapping or editing search restores normal keyboard auto-hide behavior.
+The Mobile profile defaults to top placement, with `Auto-hide when keyboard opens` disabled by default. This beta is designed to keep the top toolbar visible when Kioku focuses search automatically during startup. Tapping or editing search restores normal keyboard auto-hide behavior when enabled.
 
 ## Protection Tiers, Replacement & Host Failure Boundaries
 

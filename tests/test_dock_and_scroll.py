@@ -1374,6 +1374,7 @@ class TestStartupVisibility(unittest.TestCase):
                 env["state_box"].update(top_levels=[b], active_window=b)
                 fb = env["fastbar"]
                 fb._CURRENT_CONFIG["profiles"]["mobile"]["visible_by_default"] = visible
+                fb._CURRENT_CONFIG["profiles"]["mobile"]["keyboard_auto_hide"] = True
                 fb._on_browser_will_show(b)
                 c = fb._CONTROLLERS[b]
                 c.on_browser_show()
