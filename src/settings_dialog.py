@@ -245,21 +245,19 @@ class SettingsDialogController:
         return Path(self.opened_revision.meta_path).parent / "user_files" / "edited_profile.txt"
 
     def _read_edited_profile(self) -> ProfileName:
-        fallback = detect_default_edited_profile(self._available_width)
-        if self._addon_id == LEGACY_PACKAGE_ID:
-            return fallback
-        try:
-            stored = self._edited_profile_path.read_bytes().strip()
-        except FileNotFoundError:
-            return fallback
-        except OSError as exc:
-            logger.warning("Could not read the last Edited Profile: %s", exc)
-            return fallback
-        if stored == b"mobile":
-            return "mobile"
-        if stored == b"desktop":
-            return "desktop"
-        return fallback
+        if self._addon_id != LEGACY_PACKAGE_ID:
+            try:
+                stored = self._edited_profile_path.read_bytes().strip()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logger.warning("Could not read the last Edited Profile: %s", exc)
+            else:
+                if stored == b"mobile":
+                    return "mobile"
+                if stored == b"desktop":
+                    return "desktop"
+        return detect_default_edited_profile(self._available_width)
 
     def select_edited_profile(self, profile: Any) -> bool:
         """Switch views and remember the selection when Settings is writable."""
@@ -503,6 +501,15 @@ def open_settings_dialog(
         except (AttributeError, RuntimeError, TypeError, ValueError):
             parent_width = None
 
+    avail_w, avail_h = _available_screen_size(parent, QApplication)
+    if (
+        parent_width is None
+        and isinstance(avail_w, int)
+        and not isinstance(avail_w, bool)
+        and avail_w > 0
+    ):
+        parent_width = float(avail_w)
+
     ctrl = SettingsDialogController(
         addon_manager,
         active_addon_id,
@@ -510,8 +517,6 @@ def open_settings_dialog(
         on_saved_config=on_saved_config,
         available_width=parent_width,
     )
-
-    avail_w, avail_h = _available_screen_size(parent, QApplication)
 
     def _configure_label(lbl: Any) -> Any:
         lbl.setWordWrap(True)

@@ -304,7 +304,11 @@ class TestSettingsControllerPersistenceB1(unittest.TestCase):
                     with self.assertLogs("src.settings_dialog", level="WARNING"):
                         ctrl = SettingsDialogController(mgr, PACKAGE_ID)
                 self.assertEqual(ctrl.active_profile, "mobile")
-                preference.write_bytes(b"desktop")
+            preference.write_bytes(b"desktop")
+            with patch(
+                "src.settings_dialog.detect_environment",
+                side_effect=AssertionError("valid preference must not auto-detect"),
+            ):
                 self.assertEqual(SettingsDialogController(mgr, PACKAGE_ID).active_profile, "desktop")
             self.assertEqual(mgr.write_calls, [])
 
@@ -1237,7 +1241,72 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
 
             state["dialog_exec_hook"] = exercise
             with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
-                open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
+                open_settings_dialog(
+                    types.SimpleNamespace(width=lambda: 1440),
+                    _FakeAddonManager(root),
+                    PACKAGE_ID,
+                )
+
+    def test_open_settings_dialog_edited_profile_honors_parent_width_with_screen_fallback(self) -> None:
+        def env_for_width(*, available_width: Any = None, **_kwargs: Any) -> EnvironmentInfo:
+            return EnvironmentInfo("win32", False, available_width)
+
+        def screen_of(w: int, h: int = 844) -> Any:
+            geom = types.SimpleNamespace(width=lambda: w, height=lambda: h)
+            return types.SimpleNamespace(availableGeometry=lambda: geom)
+
+        class _Parent:
+            def __init__(self, width_fn: Any = None, screen_obj: Any = None) -> None:
+                self._width_fn = width_fn
+                self._screen_obj = screen_obj
+
+            def width(self) -> int:
+                if self._width_fn is None:
+                    return 0
+                return self._width_fn()
+
+            def screen(self) -> Any:
+                return self._screen_obj
+
+        cases = [
+            ("narrow parent width", _Parent(lambda: 400, screen_of(1440)), 1440, "mobile"),
+            ("wide parent width", _Parent(lambda: 900, screen_of(375)), 375, "desktop"),
+            ("zero parent width falls back to app screen", _Parent(lambda: 0), 375, "mobile"),
+            (
+                "raising parent width falls back to parent screen",
+                _Parent(lambda: (_ for _ in ()).throw(RuntimeError("gone")), screen_of(390)),
+                1440,
+                "mobile",
+            ),
+            ("no parent falls back to narrow app screen", None, 390, "mobile"),
+            ("no parent falls back to wide app screen", None, 1440, "desktop"),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            mgr = _FakeAddonManager(root)
+            for name, parent, screen_w, expected in cases:
+                with self.subTest(name=name), patch(
+                    "src.settings_dialog.detect_environment",
+                    side_effect=env_for_width,
+                ):
+                    qt, state = _build_fake_qt_module(screen_w, 844)
+                    seen: list[str] = []
+
+                    def exercise(_dlg: Any) -> None:
+                        combo = next(
+                            c
+                            for c in state["combos"]
+                            if not c.deleted and [v for _, v in c.items] == ["desktop", "mobile"]
+                        )
+                        seen.append(combo.currentData())
+
+                    state["dialog_exec_hook"] = exercise
+                    with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
+                        sys.modules.pop("kioku", None)
+                        sys.modules.pop("kioku.windows", None)
+                        open_settings_dialog(parent, mgr, PACKAGE_ID)
+                    self.assertEqual(seen, [expected], name)
 
     def test_checkbox_hit_area_reaches_all_row_edges(self) -> None:
         width, height = 300, TOUCH_MIN_HEIGHT_PT
