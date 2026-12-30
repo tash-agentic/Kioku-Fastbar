@@ -178,7 +178,7 @@ class TestSettingsControllerPersistenceB1(unittest.TestCase):
                 expected.remove(token)
                 expected.insert(destination - 1, token)
                 self.assertEqual(ctrl.draft["profiles"]["mobile"]["order"], expected)
-            for invalid in (0, -1, len(expected) + 1, 1):
+            for invalid in (0, -1, len(expected) + 1, 1, True, 2.5):
                 self.assertFalse(ctrl.reposition_item(expected[0], invalid))
             self.assertEqual(mgr.write_calls, [])
             self.assertTrue(ctrl.apply().saved)
@@ -1116,7 +1116,7 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
             _write_meta(root, PACKAGE_ID, {"config": default_config()})
             qt, state = _build_fake_qt_module()
             def exercise(_dlg: Any) -> None:
-                self.assertIn("Kioku Fastbar v3.0.1-beta.11", [label.text for label in state["labels"]])
+                self.assertIn("Kioku Fastbar v3.0.1-beta.12", [label.text for label in state["labels"]])
             state["dialog_exec_hook"] = exercise
             with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
                 open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
@@ -1622,9 +1622,12 @@ class TestQtReposition(unittest.TestCase):
         app = QApplication.instance() or QApplication([])
         count = len(default_config()["profiles"]["desktop"]["order"])
         observed = []
+        destination = 0
 
         def exercise(dialog: Any) -> int:
-            dialog.resize(375, 700)
+            nonlocal destination
+            if dialog.windowTitle() != "Reposition":
+                dialog.resize(375, 700)
             dialog.show()
             app.processEvents()
             field = dialog.findChild(QLineEdit)
@@ -1635,7 +1638,7 @@ class TestQtReposition(unittest.TestCase):
                     field.setText(bad)
                     QTest.keyClick(field, Qt.Key.Key_Return)
                     observed.append((move.isEnabled(), dialog.isVisible()))
-                field.setText("3")
+                field.setText(str(destination))
                 QTest.keyClick(field, Qt.Key.Key_Return)
                 return dialog.result()
 
@@ -1645,17 +1648,22 @@ class TestQtReposition(unittest.TestCase):
                 return [b for b in area.findChildren(QPushButton) if b.text() == "…"]
 
             self.assertEqual(len(buttons()), count)
-            source = buttons()[26]
-            title = source.parent().findChild(QLabel).text()
-            self.assertTrue(title.startswith("27. "))
-            area.ensureWidgetVisible(source)
-            source.click()
-            app.processEvents()
-            self.assertEqual(observed[0], ("27", Qt.InputMethodHint.ImhDigitsOnly))
-            self.assertEqual(observed[1:], [(False, True)] * 7)
-            target = buttons()[2]
-            self.assertEqual(target.parent().findChild(QLabel).text(), "3. " + title[4:])
-            self.assertTrue(area.viewport().rect().contains(target.mapTo(area.viewport(), target.rect().center())))
+            for start, destination in ((27, 3), (3, count), (count, 1)):
+                observed.clear()
+                source = buttons()[start - 1]
+                title = source.parent().findChild(QLabel).text()
+                self.assertTrue(title.startswith(f"{start}. "))
+                area.ensureWidgetVisible(source)
+                source.click()
+                # Allow delayed child shows, layout requests and scrollbar updates.
+                for _ in range(5):
+                    app.processEvents()
+                self.assertEqual(observed[0], (str(start), Qt.InputMethodHint.ImhDigitsOnly))
+                self.assertEqual(observed[1:], [(False, True)] * 7)
+                target = buttons()[destination - 1]
+                self.assertEqual(target.parent().findChild(QLabel).text(), f"{destination}. " + title.split(". ", 1)[1])
+                self.assertGreater(area.verticalScrollBar().value(), 0)
+                self.assertTrue(area.viewport().rect().contains(target.mapTo(area.viewport(), target.rect().center())))
             dialog.reject()
             return 0
 

@@ -36,6 +36,7 @@ from .config import (
     default_config,
     inspect_current_state,
     mobile_width_warning,
+    is_exact_int,
     move_order_item,
     reset_profile_to_defaults,
     save_config,
@@ -46,7 +47,7 @@ from .config import (
 )
 from .platform import detect_environment
 
-ADDON_VERSION = "3.0.1-beta.11"
+ADDON_VERSION = "3.0.1-beta.12"
 
 # PR 4: Bottom placement and Keyboard Auto-Hide UI controls enabled.
 SHOW_PR4_CONTROLS: bool = True
@@ -357,7 +358,7 @@ class SettingsDialogController:
         if not self.is_editable:
             return False
         order = self.draft["profiles"][self.active_profile]["order"]
-        if token not in order or not 1 <= position <= len(order):
+        if not is_exact_int(position) or token not in order or not 1 <= position <= len(order):
             return False
         source = order.index(token)
         if source == position - 1:
@@ -718,6 +719,11 @@ def open_settings_dialog(
             # Detaching a focused row otherwise walks Qt focus down every remaining row.
             position = scroll.verticalScrollBar().value()
             scroll.setFocus()
+        repositioning = focus_key.startswith("reposition:")
+        if repositioning:
+            # Show rebuilt rows together so Qt computes their geometry and
+            # scrollbar range before we reveal the destination.
+            container.hide()
         _clear_layout(content)
 
         content.addWidget(_configure_label(QLabel(f"Kioku Fastbar v{ADDON_VERSION}", container)))
@@ -886,8 +892,10 @@ def open_settings_dialog(
             content.addWidget(row_card)
 
         if focus_key:
+            if repositioning:
+                container.show()
             focus_targets[focus_key].setFocus()
-            if focus_key.startswith("reposition:"):
+            if repositioning:
                 scroll.ensureWidgetVisible(focus_targets[focus_key])
             else:
                 scroll.verticalScrollBar().setValue(position)
