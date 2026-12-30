@@ -47,7 +47,7 @@ from .config import (
 )
 from .platform import detect_environment, resolve_profile
 
-ADDON_VERSION = "3.0.1-beta.13"
+ADDON_VERSION = "3.0.1-beta.14"
 
 # PR 4: Bottom placement and Keyboard Auto-Hide UI controls enabled.
 SHOW_PR4_CONTROLS: bool = True
@@ -66,6 +66,7 @@ ORDER_MOVE_UP_TEXT = "↑"
 ORDER_MOVE_DOWN_TEXT = "↓"
 ORDER_MOVE_UP_ACCESSIBLE_NAME = "Up"
 ORDER_MOVE_DOWN_ACCESSIBLE_NAME = "Down"
+ORDER_MOVE_DESKTOP_QSS = "QPushButton { padding-left: 0px; padding-right: 0px; }"
 REPLACE_PROTECTED_LABEL = "Replace Protected Config with Clean v2 Defaults..."
 
 
@@ -655,6 +656,10 @@ def open_settings_dialog(
         btn = QPushButton(text, parent)
         btn.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
         btn.setFixedWidth(ORDER_MOVE_BTN_WIDTH_PT)
+        if not native_picker:
+            # Desktop Anki's global QSS pads QPushButton horizontally enough to
+            # clip a glyph out of a fixed-width button; Kioku keeps host styling.
+            btn.setStyleSheet(ORDER_MOVE_DESKTOP_QSS)
         btn.setAccessibleName(accessible_name)
         btn.setToolTip(accessible_name)
         return btn
