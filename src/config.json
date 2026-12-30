@@ -98,7 +98,7 @@
       "placement": "top",
       "density": "short_labels",
       "size_preset": "medium",
-      "keyboard_auto_hide": true,
+      "keyboard_auto_hide": false,
       "selection_dimming": true,
       "confirm_delete": true,
       "group_modes": {

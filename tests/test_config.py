@@ -590,8 +590,8 @@ class TestSchemaAndManifest(unittest.TestCase):
         manifest = json.loads((REPO_ROOT / "src" / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["package"], PACKAGE_ID)
         self.assertEqual(manifest["name"], "Kioku Fastbar")
-        self.assertEqual(manifest["human_version"], "3.0.1-beta.12")
-        self.assertEqual(manifest["version"], "3.0.1-beta.12")
+        self.assertEqual(manifest["human_version"], "3.0.1-beta.13")
+        self.assertEqual(manifest["version"], "3.0.1-beta.13")
         self.assertNotIn("conflicts", manifest)
 
     def test_action_and_legacy_mapping_counts(self) -> None:
@@ -610,6 +610,29 @@ class TestSchemaAndManifest(unittest.TestCase):
         for pname in ("desktop", "mobile"):
             self.assertEqual(len(shipped["profiles"][pname]["item_states"]), 33)
             self.assertEqual(len(shipped["profiles"][pname]["order"]), 38)
+
+    def test_shipped_defaults_and_active_config_preservation(self) -> None:
+        cfg = default_config()
+        self.assertEqual(cfg["profile_mode"], "auto")
+        for pname in ("desktop", "mobile"):
+            self.assertFalse(cfg["profiles"][pname]["keyboard_auto_hide"])
+
+        # Existing active v2 configs retain their saved values with zero writes.
+        active = default_config()
+        active["profile_mode"] = "desktop"
+        active["profiles"]["mobile"]["keyboard_auto_hide"] = True
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            meta = _write_meta(root, PACKAGE_ID, {"config": active})
+            before = meta.read_bytes()
+            mgr = FakeAddonManager(root)
+            res = load_startup_config(mgr, PACKAGE_ID)
+            self.assertEqual(res.reason, "v2")
+            self.assertEqual(mgr.write_calls, [])
+            self.assertEqual(meta.read_bytes(), before)
+            self.assertEqual(res.config["profile_mode"], "desktop")
+            self.assertTrue(res.config["profiles"]["mobile"]["keyboard_auto_hide"])
+            self.assertFalse(default_config()["profiles"]["mobile"]["keyboard_auto_hide"])
 
     def test_all_icons_exist_in_bundled_charmaps(self) -> None:
         fa = json.loads((REPO_ROOT / "src" / "qtawesome" / "fonts" / "fontawesome4.7-webfont-charmap.json").read_text(encoding="utf-8"))

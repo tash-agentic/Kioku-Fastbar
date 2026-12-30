@@ -33,6 +33,7 @@ from src.config import (
     set_profile_mode,
     set_profile_option,
 )
+from src.platform import EnvironmentInfo
 from src.settings_dialog import (
     ORDER_MOVE_BTN_WIDTH_PT,
     ORDER_MOVE_DOWN_ACCESSIBLE_NAME,
@@ -251,6 +252,64 @@ class TestSettingsControllerPersistenceB1(unittest.TestCase):
             reopened = SettingsDialogController(mgr, PACKAGE_ID)
             self.assertEqual(reopened.active_profile, "mobile")
             self.assertEqual(reopened.draft, config)
+            self.assertEqual(mgr.write_calls, [])
+
+    def test_edited_profile_defaults_to_detected_profile_with_mobile_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            mgr = _FakeAddonManager(root)
+
+            with patch(
+                "src.settings_dialog.detect_environment",
+                return_value=EnvironmentInfo("win32", False, 1440.0),
+            ):
+                self.assertEqual(SettingsDialogController(mgr, PACKAGE_ID).active_profile, "desktop")
+
+            with patch(
+                "src.settings_dialog.detect_environment",
+                return_value=EnvironmentInfo("ios", True, 390.0),
+            ) as detect:
+                ctrl = SettingsDialogController(mgr, PACKAGE_ID, available_width=390.0)
+            detect.assert_called_once_with(available_width=390.0)
+            self.assertEqual(ctrl.active_profile, "mobile")
+
+            with patch(
+                "src.settings_dialog.detect_environment",
+                return_value=EnvironmentInfo("win32", False, 430.0),
+            ):
+                self.assertEqual(SettingsDialogController(mgr, PACKAGE_ID).active_profile, "mobile")
+
+            with patch("src.settings_dialog.detect_environment", side_effect=RuntimeError("no environment")):
+                with self.assertLogs("src.settings_dialog", level="WARNING"):
+                    ctrl = SettingsDialogController(mgr, PACKAGE_ID)
+            self.assertEqual(ctrl.active_profile, "mobile")
+            self.assertFalse((root / PACKAGE_ID / "user_files").exists())
+            self.assertEqual(mgr.write_calls, [])
+
+    def test_invalid_or_unreadable_edited_profile_uses_detected_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            meta = _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            preference = meta.parent / "user_files" / "edited_profile.txt"
+            preference.parent.mkdir()
+            preference.write_bytes(b"\xffbroken")
+            mgr = _FakeAddonManager(root)
+            with patch(
+                "src.settings_dialog.detect_environment",
+                return_value=EnvironmentInfo("ios", True, 390.0),
+            ):
+                self.assertEqual(SettingsDialogController(mgr, PACKAGE_ID).active_profile, "mobile")
+                with patch.object(Path, "read_bytes", side_effect=PermissionError("unreadable")):
+                    with self.assertLogs("src.settings_dialog", level="WARNING"):
+                        ctrl = SettingsDialogController(mgr, PACKAGE_ID)
+                self.assertEqual(ctrl.active_profile, "mobile")
+            preference.write_bytes(b"desktop")
+            with patch(
+                "src.settings_dialog.detect_environment",
+                side_effect=AssertionError("valid preference must not auto-detect"),
+            ):
+                self.assertEqual(SettingsDialogController(mgr, PACKAGE_ID).active_profile, "desktop")
             self.assertEqual(mgr.write_calls, [])
 
     def test_consecutive_apply_succeeds_with_refreshed_revisions(self) -> None:
@@ -1101,11 +1160,11 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
                 with patch.dict(sys.modules, _kioku_modules(qt, {"pt": 0})):
                     return open_settings_dialog(None, mgr, PACKAGE_ID)
 
-            self.assertTrue(open_dialog("desktop", "mobile", ["Apply", "Save"]))
+            self.assertTrue(open_dialog("mobile", "desktop", ["Apply", "Save"]))
             self.assertEqual(len(mgr.write_calls), 2)
             saved_meta = meta.read_bytes()
-            self.assertFalse(open_dialog("mobile", "desktop", ["Reload", "Cancel"]))
-            self.assertFalse(open_dialog("desktop", "desktop", ["Cancel"]))
+            self.assertFalse(open_dialog("desktop", "mobile", ["Reload", "Cancel"]))
+            self.assertFalse(open_dialog("mobile", "mobile", ["Cancel"]))
             self.assertEqual(len(mgr.write_calls), 2)
             self.assertEqual(meta.read_bytes(), saved_meta)
             self.assertEqual(_saved_config(root)["profile_mode"], "mobile")
@@ -1116,7 +1175,7 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
             _write_meta(root, PACKAGE_ID, {"config": default_config()})
             qt, state = _build_fake_qt_module()
             def exercise(_dlg: Any) -> None:
-                self.assertIn("Kioku Fastbar v3.0.1-beta.12", [label.text for label in state["labels"]])
+                self.assertIn("Kioku Fastbar v3.0.1-beta.13", [label.text for label in state["labels"]])
             state["dialog_exec_hook"] = exercise
             with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
                 open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
@@ -1182,7 +1241,72 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
 
             state["dialog_exec_hook"] = exercise
             with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
-                open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
+                open_settings_dialog(
+                    types.SimpleNamespace(width=lambda: 1440),
+                    _FakeAddonManager(root),
+                    PACKAGE_ID,
+                )
+
+    def test_open_settings_dialog_edited_profile_honors_parent_width_with_screen_fallback(self) -> None:
+        def env_for_width(*, available_width: Any = None, **_kwargs: Any) -> EnvironmentInfo:
+            return EnvironmentInfo("win32", False, available_width)
+
+        def screen_of(w: int, h: int = 844) -> Any:
+            geom = types.SimpleNamespace(width=lambda: w, height=lambda: h)
+            return types.SimpleNamespace(availableGeometry=lambda: geom)
+
+        class _Parent:
+            def __init__(self, width_fn: Any = None, screen_obj: Any = None) -> None:
+                self._width_fn = width_fn
+                self._screen_obj = screen_obj
+
+            def width(self) -> int:
+                if self._width_fn is None:
+                    return 0
+                return self._width_fn()
+
+            def screen(self) -> Any:
+                return self._screen_obj
+
+        cases = [
+            ("narrow parent width", _Parent(lambda: 400, screen_of(1440)), 1440, "mobile"),
+            ("wide parent width", _Parent(lambda: 900, screen_of(375)), 375, "desktop"),
+            ("zero parent width falls back to app screen", _Parent(lambda: 0), 375, "mobile"),
+            (
+                "raising parent width falls back to parent screen",
+                _Parent(lambda: (_ for _ in ()).throw(RuntimeError("gone")), screen_of(390)),
+                1440,
+                "mobile",
+            ),
+            ("no parent falls back to narrow app screen", None, 390, "mobile"),
+            ("no parent falls back to wide app screen", None, 1440, "desktop"),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            mgr = _FakeAddonManager(root)
+            for name, parent, screen_w, expected in cases:
+                with self.subTest(name=name), patch(
+                    "src.settings_dialog.detect_environment",
+                    side_effect=env_for_width,
+                ):
+                    qt, state = _build_fake_qt_module(screen_w, 844)
+                    seen: list[str] = []
+
+                    def exercise(_dlg: Any) -> None:
+                        combo = next(
+                            c
+                            for c in state["combos"]
+                            if not c.deleted and [v for _, v in c.items] == ["desktop", "mobile"]
+                        )
+                        seen.append(combo.currentData())
+
+                    state["dialog_exec_hook"] = exercise
+                    with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
+                        sys.modules.pop("kioku", None)
+                        sys.modules.pop("kioku.windows", None)
+                        open_settings_dialog(parent, mgr, PACKAGE_ID)
+                    self.assertEqual(seen, [expected], name)
 
     def test_checkbox_hit_area_reaches_all_row_edges(self) -> None:
         width, height = 300, TOUCH_MIN_HEIGHT_PT
@@ -1585,10 +1709,10 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
                 bar.setValue = lambda value: setattr(bar, "position", value)
                 scroll.verticalScrollBar = lambda: bar
                 profile = _combo(["desktop", "mobile"])
-                profile.setCurrentIndex(1)
-                profile.currentIndexChanged.emit(1)
+                profile.setCurrentIndex(0)
+                profile.currentIndexChanged.emit(0)
                 self.assertTrue(profile.deleted)
-                self.assertEqual(_combo(["desktop", "mobile"]).currentData(), "mobile")
+                self.assertEqual(_combo(["desktop", "mobile"]).currentData(), "desktop")
                 self.assertEqual(dlg.layout().geometry().bottom(), rest_bottom)
                 _assert_actions()
                 self.assertEqual(mgr.write_calls, [])
@@ -1598,7 +1722,8 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
                 self.assertEqual(len(mgr.write_calls), 1)
                 saved = mgr.write_calls[0][1]
                 self.assertEqual(saved["profile_mode"], "desktop")
-                self.assertEqual(saved["profiles"]["desktop"]["density"], next_density)
+                self.assertEqual(saved["profiles"]["mobile"]["density"], next_density)
+                self.assertEqual(saved["profiles"]["desktop"]["density"], "full_labels")
                 _assert_actions()
 
             state["dialog_exec_hook"] = exercise

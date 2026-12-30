@@ -45,9 +45,9 @@ from .config import (
     set_profile_mode,
     set_profile_option,
 )
-from .platform import detect_environment
+from .platform import detect_environment, resolve_profile
 
-ADDON_VERSION = "3.0.1-beta.12"
+ADDON_VERSION = "3.0.1-beta.13"
 
 # PR 4: Bottom placement and Keyboard Auto-Hide UI controls enabled.
 SHOW_PR4_CONTROLS: bool = True
@@ -92,6 +92,19 @@ def uses_native_settings_picker() -> bool:
     """True when Settings combos open a Kioku/iOS native picker overlay."""
     env = detect_environment()
     return env.kioku_loaded or env.sys_platform == "ios"
+
+
+def detect_default_edited_profile(available_width: Optional[float] = None) -> ProfileName:
+    """Return the auto-detected Edited Profile, preferring Mobile as fallback."""
+    try:
+        env = detect_environment(available_width=available_width)
+        detected = resolve_profile("auto", env)
+    except Exception as exc:
+        logger.warning("Could not detect the default Edited Profile: %s", exc)
+        return "mobile"
+    if detected == "desktop":
+        return "desktop"
+    return "mobile"
 
 
 def _kioku_keyboard_overlap(widget: Any) -> Optional[int]:
@@ -212,11 +225,13 @@ class SettingsDialogController:
         *,
         resolve_addon_id: Optional[Callable[[], str]] = None,
         on_saved_config: Optional[Callable[[dict[str, Any]], None]] = None,
+        available_width: Optional[float] = None,
     ) -> None:
         self._addon_manager = addon_manager
         self._addon_id = active_addon_id
         self._resolve_addon_id = resolve_addon_id
         self._on_saved_config = on_saved_config
+        self._available_width = available_width
         self.classification: ConfigClassification = inspect_current_state(addon_manager, active_addon_id)
         self.opened_revision: MetaRevision = self.classification.revision
         self.source_revision: Optional[MetaRevision] = self.classification.source_revision
@@ -230,16 +245,19 @@ class SettingsDialogController:
         return Path(self.opened_revision.meta_path).parent / "user_files" / "edited_profile.txt"
 
     def _read_edited_profile(self) -> ProfileName:
-        if self._addon_id == LEGACY_PACKAGE_ID:
-            return "desktop"
-        try:
-            if self._edited_profile_path.read_bytes().strip() == b"mobile":
-                return "mobile"
-        except FileNotFoundError:
-            return "desktop"
-        except OSError as exc:
-            logger.warning("Could not read the last Edited Profile: %s", exc)
-        return "desktop"
+        if self._addon_id != LEGACY_PACKAGE_ID:
+            try:
+                stored = self._edited_profile_path.read_bytes().strip()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logger.warning("Could not read the last Edited Profile: %s", exc)
+            else:
+                if stored == b"mobile":
+                    return "mobile"
+                if stored == b"desktop":
+                    return "desktop"
+        return detect_default_edited_profile(self._available_width)
 
     def select_edited_profile(self, profile: Any) -> bool:
         """Switch views and remember the selection when Settings is writable."""
@@ -473,14 +491,32 @@ def open_settings_dialog(
         Qt,
     )
 
+    parent_width: Optional[float] = None
+    if parent is not None:
+        try:
+            raw_width = getattr(parent, "width", None)
+            width_value = raw_width() if callable(raw_width) else raw_width
+            if isinstance(width_value, (int, float)) and not isinstance(width_value, bool) and width_value > 0:
+                parent_width = float(width_value)
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            parent_width = None
+
+    avail_w, avail_h = _available_screen_size(parent, QApplication)
+    if (
+        parent_width is None
+        and isinstance(avail_w, int)
+        and not isinstance(avail_w, bool)
+        and avail_w > 0
+    ):
+        parent_width = float(avail_w)
+
     ctrl = SettingsDialogController(
         addon_manager,
         active_addon_id,
         resolve_addon_id=resolve_addon_id,
         on_saved_config=on_saved_config,
+        available_width=parent_width,
     )
-
-    avail_w, avail_h = _available_screen_size(parent, QApplication)
 
     def _configure_label(lbl: Any) -> Any:
         lbl.setWordWrap(True)
