@@ -46,7 +46,7 @@ from .config import (
 )
 from .platform import detect_environment
 
-ADDON_VERSION = "3.0.1-beta.10"
+ADDON_VERSION = "3.0.1-beta.11"
 
 # PR 4: Bottom placement and Keyboard Auto-Hide UI controls enabled.
 SHOW_PR4_CONTROLS: bool = True
@@ -59,7 +59,7 @@ PREVIEW_MAX_HEIGHT_PT = 420
 COMPACT_MARGIN_PT = 8
 ORDER_CARD_MARGIN_PT = 4
 ROW_SPACING_PT = 6
-ORDER_MOVE_BTN_WIDTH_PT = 56
+ORDER_MOVE_BTN_WIDTH_PT = 48
 ORDER_ROW_MIN_COMBO_WIDTH_PT = 120
 ORDER_MOVE_UP_TEXT = "↑"
 ORDER_MOVE_DOWN_TEXT = "↓"
@@ -152,8 +152,8 @@ def estimate_order_row_min_width_pt() -> int:
         + 2 * COMPACT_MARGIN_PT
         + 2 * ORDER_CARD_MARGIN_PT
         + ORDER_ROW_MIN_COMBO_WIDTH_PT
-        + 2 * ORDER_MOVE_BTN_WIDTH_PT
-        + 2 * ROW_SPACING_PT
+        + 3 * ORDER_MOVE_BTN_WIDTH_PT
+        + 3 * ROW_SPACING_PT
     )
 
 
@@ -351,6 +351,19 @@ class SettingsDialogController:
     def move_item(self, token: str, direction: str) -> None:
         if self.is_editable:
             self.draft = move_order_item(self.draft, self.active_profile, token, direction)  # type: ignore[arg-type]
+
+    def reposition_item(self, token: str, position: int) -> bool:
+        """Insert at the requested one-based position in the edited draft only."""
+        if not self.is_editable:
+            return False
+        order = self.draft["profiles"][self.active_profile]["order"]
+        if token not in order or not 1 <= position <= len(order):
+            return False
+        source = order.index(token)
+        if source == position - 1:
+            return False
+        order.insert(position - 1, order.pop(source))
+        return True
 
     def update_group_mode(self, group_id: str, mode: str) -> None:
         if self.is_editable:
@@ -609,6 +622,46 @@ def open_settings_dialog(
         btn.setToolTip(accessible_name)
         return btn
 
+    def _reposition(token: str, title: str) -> None:
+        from aqt.qt import QLineEdit  # type: ignore[import-not-found]
+
+        order = ctrl.draft["profiles"][ctrl.active_profile]["order"]
+        count = len(order)
+        prompt = QDialog(dlg)
+        prompt.setWindowTitle("Reposition")
+        layout = QVBoxLayout(prompt)
+        layout.addWidget(_configure_label(QLabel(f"Move {title} to position (1–{count})", prompt)))
+        field = QLineEdit(prompt)
+        field.setAccessibleName("Position")
+        field.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
+        field.setInputMethodHints(Qt.InputMethodHint.ImhDigitsOnly)
+        field.setText(str(order.index(token) + 1))
+        field.selectAll()
+        layout.addWidget(field)
+        buttons = QHBoxLayout()
+        cancel = _configure_button(QPushButton("Cancel", prompt))
+        cancel.setAutoDefault(False)
+        cancel.clicked.connect(prompt.reject)
+        move = _configure_button(QPushButton("Move", prompt))
+        move.setDefault(True)
+        move.clicked.connect(prompt.accept)
+        buttons.addWidget(cancel)
+        buttons.addWidget(move)
+        layout.addLayout(buttons)
+
+        def validate(text: str) -> None:
+            # Keyboard hints alone cannot constrain paste or hardware keyboards.
+            move.setEnabled(len(text) <= len(str(count)) and text.isascii()
+                            and text.isdigit() and 1 <= int(text) <= count)
+
+        field.textChanged.connect(validate)
+        field.setFocus()
+        try:
+            if prompt.exec() and move.isEnabled() and ctrl.reposition_item(token, int(field.text())):
+                _refresh_ui(f"reposition:{token}")
+        finally:
+            prompt.deleteLater()
+
     def _clear_layout(lay: Any) -> None:
         clear_layout_recursive(lay)
 
@@ -793,7 +846,7 @@ def open_settings_dialog(
             card_layout.setSpacing(4)
 
             title = f"[Group] {GROUP_SPECS[token].full_label}" if token in GROUP_SPECS else ACTION_SPECS[token].full_label
-            lbl = _configure_label(QLabel(title, row_card))
+            lbl = _configure_label(QLabel(f"{idx + 1}. {title}", row_card))
             card_layout.addWidget(lbl)
 
             controls_row = QHBoxLayout()
@@ -824,12 +877,20 @@ def open_settings_dialog(
 
             controls_row.addWidget(up_btn)
             controls_row.addWidget(down_btn)
+            reposition = _make_order_move_button("…", f"Reposition {title}", row_card)
+            reposition.setEnabled(editable and len(order) > 1)
+            reposition.clicked.connect(lambda _c=False, t=token, name=title: _reposition(t, name))
+            focus_targets[f"reposition:{token}"] = reposition
+            controls_row.addWidget(reposition)
             card_layout.addLayout(controls_row)
             content.addWidget(row_card)
 
         if focus_key:
             focus_targets[focus_key].setFocus()
-            scroll.verticalScrollBar().setValue(position)
+            if focus_key.startswith("reposition:"):
+                scroll.ensureWidgetVisible(focus_targets[focus_key])
+            else:
+                scroll.verticalScrollBar().setValue(position)
 
     def _on_replace_clicked() -> None:
         if not ctrl.can_replace_protected or ctrl.last_conflict:

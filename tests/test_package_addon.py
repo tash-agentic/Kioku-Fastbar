@@ -65,7 +65,7 @@ class TestPackageAddonB5(unittest.TestCase):
 
     def check_archive(self, archive: Path) -> None:
         self.assertTrue(archive.is_file())
-        self.assertEqual(archive.name, "Kioku-Fastbar-v3.0.1-beta.10.ankiaddon")
+        self.assertEqual(archive.name, "Kioku-Fastbar-v3.0.1-beta.11.ankiaddon")
 
         with zipfile.ZipFile(archive, "r") as zf:
             names = zf.namelist()
@@ -81,7 +81,7 @@ class TestPackageAddonB5(unittest.TestCase):
             # Manifest and config JSON are valid.
             manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
             self.assertEqual(manifest["package"], "kioku_fastbar")
-            self.assertEqual(manifest["human_version"], "3.0.1-beta.10")
+            self.assertEqual(manifest["human_version"], "3.0.1-beta.11")
             self.assertEqual(manifest["version"], manifest["human_version"])
             self.assertEqual(archive.name, f"Kioku-Fastbar-v{manifest['version']}.ankiaddon")
             from src.settings_dialog import ADDON_VERSION

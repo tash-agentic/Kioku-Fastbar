@@ -164,6 +164,27 @@ class TestPureSettingsHelpers(unittest.TestCase):
 
 
 class TestSettingsControllerPersistenceB1(unittest.TestCase):
+    def test_absolute_moves_preserve_other_rows_and_profile_until_apply(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            config = default_config()
+            _write_meta(root, PACKAGE_ID, {"config": config})
+            mgr = _FakeAddonManager(root)
+            ctrl = SettingsDialogController(mgr, PACKAGE_ID)
+            ctrl.select_edited_profile("mobile")
+            expected = config["profiles"]["mobile"]["order"].copy()
+            for token, destination in ((expected[26], 3), ("group_flags", len(expected)), ("group_flags", 1)):
+                self.assertTrue(ctrl.reposition_item(token, destination))
+                expected.remove(token)
+                expected.insert(destination - 1, token)
+                self.assertEqual(ctrl.draft["profiles"]["mobile"]["order"], expected)
+            for invalid in (0, -1, len(expected) + 1, 1):
+                self.assertFalse(ctrl.reposition_item(expected[0], invalid))
+            self.assertEqual(mgr.write_calls, [])
+            self.assertTrue(ctrl.apply().saved)
+            config["profiles"]["mobile"]["order"] = expected
+            self.assertEqual(_saved_config(root), config)
+
     def test_edited_profile_selection_does_not_write_in_protected_dialogs(self) -> None:
         for addon_id, meta_content in (
             (LEGACY_PACKAGE_ID, {"config": default_config()}),
@@ -1031,6 +1052,7 @@ class TestPostWriteConflictAndEditLocks(unittest.TestCase):
             ctrl.update_option("confirm_delete", True)
             ctrl.update_item_state("toggle_mark", "pinned")
             ctrl.move_item("undo", "down")
+            self.assertFalse(ctrl.reposition_item("undo", 5))
             ctrl.update_group_mode("group_flags", "individual")
             ctrl.copy_desktop_to_mobile()
             ctrl.reset_active_profile()
@@ -1094,7 +1116,7 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
             _write_meta(root, PACKAGE_ID, {"config": default_config()})
             qt, state = _build_fake_qt_module()
             def exercise(_dlg: Any) -> None:
-                self.assertIn("Kioku Fastbar v3.0.1-beta.10", [label.text for label in state["labels"]])
+                self.assertIn("Kioku Fastbar v3.0.1-beta.11", [label.text for label in state["labels"]])
             state["dialog_exec_hook"] = exercise
             with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
                 open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
@@ -1584,6 +1606,66 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
                 open_settings_dialog(None, mgr, PACKAGE_ID)
             self.assertEqual(len(mgr.write_calls), 1)
             self.assertEqual(_saved_config(root)["profile_mode"], "desktop")
+
+
+class TestQtReposition(unittest.TestCase):
+    def test_numbered_rows_and_keyboard_submission(self) -> None:
+        import importlib.util
+        import os
+
+        if not importlib.util.find_spec("aqt") or not importlib.util.find_spec("PyQt6"):
+            self.skipTest("requires Desktop Anki with PyQt6")
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from aqt.qt import QApplication, QDialog, QLabel, QLineEdit, QPushButton, QScrollArea, Qt
+        from PyQt6.QtTest import QTest
+
+        app = QApplication.instance() or QApplication([])
+        count = len(default_config()["profiles"]["desktop"]["order"])
+        observed = []
+
+        def exercise(dialog: Any) -> int:
+            dialog.resize(375, 700)
+            dialog.show()
+            app.processEvents()
+            field = dialog.findChild(QLineEdit)
+            if field is not None:
+                move = next(b for b in dialog.findChildren(QPushButton) if b.text() == "Move")
+                observed.append((field.selectedText(), field.inputMethodHints()))
+                for bad in ("", "0", "-1", "3.5", "xx", str(count + 1), "9" * 5000):
+                    field.setText(bad)
+                    QTest.keyClick(field, Qt.Key.Key_Return)
+                    observed.append((move.isEnabled(), dialog.isVisible()))
+                field.setText("3")
+                QTest.keyClick(field, Qt.Key.Key_Return)
+                return dialog.result()
+
+            area = dialog.findChild(QScrollArea)
+
+            def buttons() -> list[Any]:
+                return [b for b in area.findChildren(QPushButton) if b.text() == "…"]
+
+            self.assertEqual(len(buttons()), count)
+            source = buttons()[26]
+            title = source.parent().findChild(QLabel).text()
+            self.assertTrue(title.startswith("27. "))
+            area.ensureWidgetVisible(source)
+            source.click()
+            app.processEvents()
+            self.assertEqual(observed[0], ("27", Qt.InputMethodHint.ImhDigitsOnly))
+            self.assertEqual(observed[1:], [(False, True)] * 7)
+            target = buttons()[2]
+            self.assertEqual(target.parent().findChild(QLabel).text(), "3. " + title[4:])
+            self.assertTrue(area.viewport().rect().contains(target.mapTo(area.viewport(), target.rect().center())))
+            dialog.reject()
+            return 0
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            manager = _FakeAddonManager(root)
+            with patch.object(QDialog, "exec", exercise):
+                open_settings_dialog(None, manager, PACKAGE_ID)
+            self.assertEqual(manager.write_calls, [])
 
 
 class TestQtSettingsSwipe(unittest.TestCase):
