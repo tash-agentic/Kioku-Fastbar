@@ -39,12 +39,15 @@ FORBIDDEN_NAMES: frozenset[str] = frozenset({".DS_Store", "Thumbs.db", "meta.jso
 FORBIDDEN_SUFFIXES: tuple[str, ...] = (".pyc", ".pyo")
 
 
+NUMBER = r"(?:0|[1-9][0-9]*)"
+BASE_VERSION = rf"{NUMBER}\.{NUMBER}\.{NUMBER}"
+
+
 def resolve_version(manifest_path: Path) -> str:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     version = manifest.get("version")
-    number = r"(?:0|[1-9][0-9]*)"
     if (not isinstance(version, str) or version != manifest.get("human_version")
-            or not re.fullmatch(rf"{number}\.{number}\.{number}(?:-(?:beta|dev)\.[1-9][0-9]*)?", version)):
+            or not re.fullmatch(rf"{BASE_VERSION}(?:-(?:beta|dev)\.[1-9][0-9]*)?", version)):
         raise ValueError("Expected matching X.Y.Z or numbered beta/dev versions")
     return version
 
@@ -88,7 +91,7 @@ def deliver_for_testing(folder: Path) -> Path:
 
 def release(tag: str, dist_dir: Path = DIST_DIR) -> Path:
     """Validate the entire tag before stamping an isolated copy of the payload."""
-    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-dev\.[1-9][0-9]*)?", tag):
+    if not re.fullmatch(rf"v{BASE_VERSION}(?:-dev\.[1-9][0-9]*)?", tag):
         raise ValueError("Invalid release tag")
     version = tag[1:]
     source = resolve_version(SRC_DIR / "manifest.json")

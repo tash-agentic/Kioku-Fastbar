@@ -155,7 +155,10 @@ def install(files):
 def preferences():
     meta = ROOT / "meta.json"
     config = json.loads(meta.read_bytes()).get("config", {}) if meta.exists() else {}
-    return config.get("auto_update", True) is True, config.get("update_channel", "stable")
+    if not isinstance(config, dict):
+        config = {}
+    channel = "dev" if config.get("update_channel") == "dev" else "stable"
+    return config.get("auto_update", True) is True, channel
 
 
 def check(manual):
@@ -183,7 +186,16 @@ def check(manual):
 
 
 def launch(mw, manual=False, ready=None):
+    def notify(message):
+        def show():
+            from aqt.utils import tooltip
+            tooltip(message)
+
+        mw.taskman.run_on_main(show)
+
     if not LOCK.acquire(blocking=False):
+        if manual:
+            notify("Fastbar update check already in progress.")
         return
 
     def worker():
@@ -196,11 +208,7 @@ def launch(mw, manual=False, ready=None):
         finally:
             LOCK.release()
         if manual:
-            def notify():
-                from aqt.utils import tooltip
-                tooltip(message)
-
-            mw.taskman.run_on_main(notify)
+            notify(message)
 
     try:
         threading.Thread(target=worker, daemon=True).start()

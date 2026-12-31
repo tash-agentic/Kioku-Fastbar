@@ -127,6 +127,20 @@ class Updates(unittest.TestCase):
             u.check(True)
             select.assert_called_with("dev", "3.0.0")
 
+    def test_missing_or_unknown_preferences(self):
+        for config in (None, [], {"update_channel": "other"}):
+            self.meta.write_text(json.dumps({"config": config}))
+            self.assertEqual(u.preferences(), (True, "stable"))
+
+    def test_busy_manual_check_gives_feedback(self):
+        mw, utils = Mock(), Mock()
+        with u.LOCK, patch.dict(sys.modules, {"aqt.utils": utils}):
+            u.launch(mw)
+            mw.taskman.run_on_main.assert_not_called()
+            u.launch(mw, manual=True)
+            mw.taskman.run_on_main.call_args.args[0]()
+            utils.tooltip.assert_called_once_with("Fastbar update check already in progress.")
+
     def test_menu_and_silent_failure(self):
         mw = Mock()
         with patch.object(u, "launch") as launch:
