@@ -15,6 +15,19 @@ def _has_anki_runtime() -> bool:
 
 
 if _has_anki_runtime():
-    from . import fastbar
+    try:
+        from . import updater
 
-    fastbar.init_addon()
+        updater.start(sys.modules["aqt"].mw)
+    except Exception:
+        pass  # Offline or incompatible hosts must still load Fastbar.
+
+    try:
+        from . import fastbar
+
+        fastbar.init_addon()
+    except Exception:
+        # Let the host finish startup so the repair worker can run.
+        import traceback
+
+        traceback.print_exc()

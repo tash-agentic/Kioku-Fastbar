@@ -1,10 +1,21 @@
-# Fastbar-with nightmode support
- Fastbar add-on updated to support nightmode.  I also added a button for reschedule and reposition
+# Kioku Fastbar
 
-See this link for Ankiweb download and details: https://ankiweb.net/shared/info/46611790
- 
+Install **kioku-fastbar.ankiaddon** from the [latest public release](https://github.com/tash-agentic/Kioku-Fastbar/releases/latest) in Kioku or Desktop Anki, then restart. Older builds need this one manual install. No GitHub account or token is required.
 
----
+## Updates
+
+Fastbar checks GitHub in the background on startup at most once every 12 hours. GitHub receives an ordinary download request, without collection or profile data. Offline checks fail silently. Restart after an update to load the new code. Use **Tools → Check for Updates (Kioku Fastbar)** to check immediately, even with automatic checks off.
+
+In Fastbar Settings, choose **Stable** (default) or **Dev** and save. Dev accepts numbered development pre-releases and newer stable versions. Switching back waits for a newer stable release and never downgrades. To stop automatic installation, turn off **Automatically update Fastbar**. Both choices apply across profiles.
+
+Updates trust this repository's release publishers. SHA-256 detects corruption, not compromise of the publishing account. Only the fixed package file list is replaced. Settings and user files stay in place. After a file lock, close other instances and restart to retry recovery. If the host cannot run the updater, reinstall the latest stable asset manually.
+
+## Publishing
+
+After merge, advance the dev branch to the reviewed commit. Push a tag such as `v3.1.0-dev.1` there first. Install the pre-release manually on the test iPhone, select Dev, and verify cold startup, toolbar visibility after Browser layout restoration, touch actions, Settings persistence and manual checks. Test an upgrade with the next numbered pre-release. Check Desktop Anki too. Tag the tested commit `v3.1.0` only after those checks pass. The workflow stamps the package from the tag and publishes the archive and its checksum. Use increasing stable versions because each stable tag becomes Latest.
+
+## Upstream credits
+
 **Please consider supporting us via:**
 
 * **[Patreon](https://www.patreon.com/ankingmed)**- _Get individualized Anki, Premed or Med school help_

@@ -47,7 +47,7 @@ from .config import (
 )
 from .platform import detect_environment, resolve_profile
 
-ADDON_VERSION = "3.0.1-beta.14"
+from .package_files import ADDON_VERSION
 
 # PR 4: Bottom placement and Keyboard Auto-Hide UI controls enabled.
 SHOW_PR4_CONTROLS: bool = True
@@ -794,6 +794,26 @@ def open_settings_dialog(
         ep_combo.currentIndexChanged.connect(_on_profile_changed)
         content.addWidget(ep_label)
         content.addWidget(ep_combo)
+
+        channel = _new_combo(container)
+        channel.addItem("Stable", "stable")
+        channel.addItem("Dev (pre-releases)", "dev")
+        channel.setCurrentIndex(max(0, channel.findData(ctrl.draft["update_channel"])))
+        channel.setEnabled(editable)
+        channel.currentIndexChanged.connect(
+            lambda _i: ctrl.draft.update(update_channel=channel.currentData()) if ctrl.is_editable else None
+        )
+        content.addWidget(_configure_label(QLabel("Update Channel", container)))
+        content.addWidget(channel)
+        automatic = _TouchCheckBox("Automatically update Fastbar", container)
+        automatic.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
+        automatic.setMinimumWidth(0)
+        automatic.setChecked(ctrl.draft["auto_update"])
+        automatic.setEnabled(editable)
+        automatic.toggled.connect(
+            lambda checked: ctrl.draft.update(auto_update=bool(checked)) if ctrl.is_editable else None
+        )
+        content.addWidget(automatic)
 
         prof = ctrl.draft["profiles"][ctrl.active_profile]
 

@@ -1,0 +1,212 @@
+"""Anonymous GitHub updates. No Fastbar or Qt imports on the repair path."""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import tempfile
+import threading
+import time
+import urllib.request
+import zipfile
+
+from .package_files import ADDON_VERSION, ALLOWLIST
+
+ROOT = Path(__file__).resolve().parent
+REPO = "tash-agentic/Kioku-Fastbar"
+API = f"https://api.github.com/repos/{REPO}/releases"
+ASSET = "kioku-fastbar.ankiaddon"
+INTERVAL = 12 * 3600
+LIMIT = 8 * 1024 * 1024
+LOCK = threading.Lock()
+NUMBER = r"(0|[1-9][0-9]*)"
+VERSION = re.compile(rf"{NUMBER}\.{NUMBER}\.{NUMBER}(?:-(beta|dev)\.([1-9][0-9]*))?")
+
+
+def rank(version):
+    match = VERSION.fullmatch(version)
+    if not match:
+        raise ValueError("Invalid version")
+    major, minor, patch, channel, sequence = match.groups()
+    return (int(major), int(minor), int(patch),
+            {"beta": 0, "dev": 1, None: 2}[channel], int(sequence or 0))
+
+
+def fetch(url, limit):
+    request = urllib.request.Request(url, headers={"User-Agent": "Kioku-Fastbar"})
+    with urllib.request.urlopen(request, timeout=12) as response:
+        data = response.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("Oversized download")
+        return data
+
+
+def candidate(channel, current):
+    best = current
+    if channel == "stable":
+        releases = [json.loads(fetch(API + "/latest", LIMIT))]
+    else:
+        releases = json.loads(fetch(API + "?per_page=100", LIMIT))
+    for release in releases:
+        tag = release.get("tag_name", "")
+        if release.get("draft") or not tag.startswith("v"):
+            continue
+        version = tag[1:]
+        if not VERSION.fullmatch(version) or "-beta." in version:
+            continue
+        dev = "-dev." in version
+        if release.get("prerelease") is not dev or (dev and channel != "dev"):
+            continue
+        if rank(version) > rank(best):
+            best = version
+    return best
+
+
+def download(version):
+    url = f"https://github.com/{REPO}/releases/download/v{version}/{ASSET}"
+    checksum = fetch(url + ".sha256", 256).decode("ascii").strip()
+    data = fetch(url, LIMIT)
+    if checksum != hashlib.sha256(data).hexdigest() + "  " + ASSET:
+        raise ValueError("Bad checksum")
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        if sorted(archive.namelist()) != sorted(ALLOWLIST):
+            raise ValueError("Unexpected package contents")
+        if sum(item.file_size for item in archive.infolist()) > LIMIT * 2:
+            raise ValueError("Oversized archive")
+        for item in archive.infolist():
+            if stat.S_ISLNK(item.external_attr >> 16):
+                raise ValueError("Archive link")
+        files = {name: archive.read(name) for name in ALLOWLIST}
+    manifest = json.loads(files["manifest.json"])
+    if (manifest["package"] != "kioku_fastbar" or
+            manifest["version"] != version or manifest["human_version"] != version):
+        raise ValueError("Wrong package or version")
+    for name, data in files.items():
+        if name.endswith(".py"):
+            compile(data, name, "exec")
+    return files
+
+
+def target(name):
+    path = ROOT / name
+    if path.resolve() != path or path.is_symlink():
+        raise ValueError("Unexpected link in installation")
+    return path
+
+
+def recover():
+    """Restore only files already swapped. Keep failed restores for next boot."""
+    work = target(".fastbar-rollback")
+    if not work.exists():
+        return
+    errors = []
+    for name in reversed(ALLOWLIST):
+        if (work / "new" / name).exists():
+            continue
+        try:
+            backup = target(".fastbar-rollback/old/" + name)
+            if backup.exists():
+                os.replace(backup, target(name))
+            elif (work / "absent" / name).exists():
+                target(name).unlink(missing_ok=True)
+        except OSError as exc:
+            errors.append(exc)
+    if errors:
+        raise errors[0]
+    with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+        work.rename(Path(tmp) / "restored")
+
+
+def install(files):
+    """Publish a rollback journal before changing any live file on this volume."""
+    work = target(".fastbar-rollback")
+    with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+        stage = Path(tmp) / "pending"
+        for name in ALLOWLIST:
+            live = target(name)
+            live.parent.mkdir(parents=True, exist_ok=True)
+            new = stage / "new" / name
+            new.parent.mkdir(parents=True, exist_ok=True)
+            new.write_bytes(files[name])
+            if live.exists():
+                old = stage / "old" / name
+                old.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(live, old)
+            else:
+                marker = stage / "absent" / name
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.touch()
+        stage.rename(work)
+        try:
+            for name in ALLOWLIST:
+                os.replace(work / "new" / name, target(name))
+            work.rename(Path(tmp) / "done")
+        except Exception:
+            recover()
+            raise
+
+
+def preferences():
+    meta = ROOT / "meta.json"
+    config = json.loads(meta.read_bytes()).get("config", {}) if meta.exists() else {}
+    return config.get("auto_update", True) is True, config.get("update_channel", "stable")
+
+
+def check(manual):
+    enabled, channel = preferences()
+    if not manual and not enabled:
+        return
+    stamp = target(".fastbar-last-check")
+    now = time.time()
+    if not manual and stamp.exists() and 0 <= now - stamp.stat().st_mtime < INTERVAL:
+        return
+    stamp.touch()
+    if target(".fastbar-rollback").exists():
+        raise RuntimeError("Restart to recover previous installation")
+    manifest = ROOT / "manifest.json"
+    current = json.loads(manifest.read_bytes())["version"] if manifest.exists() else ADDON_VERSION
+    version = candidate(channel, current)
+    if version == current:
+        return "No newer Fastbar release available."
+    files = download(version)
+    if preferences() != (enabled, channel):
+        return "Update settings changed. Check again."
+    install(files)
+    return f"Fastbar {version} installed. Restart to finish."
+
+
+def launch(mw, manual=False):
+    if not LOCK.acquire(blocking=False):
+        return
+
+    def worker():
+        try:
+            message = check(manual)
+        except Exception:
+            message = "Could not update Fastbar. Try again after restarting."
+        finally:
+            LOCK.release()
+        if manual:
+            def notify():
+                from aqt.utils import tooltip
+                tooltip(message)
+
+            mw.taskman.run_on_main(notify)
+
+    try:
+        threading.Thread(target=worker, daemon=True).start()
+    except Exception:
+        LOCK.release()
+        raise
+
+
+def start(mw):
+    recover()
+    launch(mw)
+    action = mw.form.menuTools.addAction("Check for Updates (Kioku Fastbar)")
+    action.triggered.connect(lambda *_: launch(mw, manual=True))

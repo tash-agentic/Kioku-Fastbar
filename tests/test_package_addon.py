@@ -45,7 +45,7 @@ class TestPackageAddonB5(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "manifest.json"
-            for version in ("3.0.1", "3.0.1-beta.14"):
+            for version in ("3.0.1", "3.0.1-beta.14", "3.1.0-dev.1"):
                 path.write_text(json.dumps(dict(version=version, human_version=version)), encoding="utf-8")
                 self.assertEqual(resolve_version(path), version)
             for version in ("3.0", "3.0.1-beta.0", "3.0.1-beta.01", "../3.0.1", None):
@@ -65,7 +65,7 @@ class TestPackageAddonB5(unittest.TestCase):
 
     def check_archive(self, archive: Path) -> None:
         self.assertTrue(archive.is_file())
-        self.assertEqual(archive.name, "Kioku-Fastbar-v3.0.1-beta.14.ankiaddon")
+        self.assertEqual(archive.name, "Kioku-Fastbar-v3.1.0-beta.1.ankiaddon")
 
         with zipfile.ZipFile(archive, "r") as zf:
             names = zf.namelist()
@@ -81,7 +81,7 @@ class TestPackageAddonB5(unittest.TestCase):
             # Manifest and config JSON are valid.
             manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
             self.assertEqual(manifest["package"], "kioku_fastbar")
-            self.assertEqual(manifest["human_version"], "3.0.1-beta.14")
+            self.assertEqual(manifest["human_version"], "3.1.0-beta.1")
             self.assertEqual(manifest["version"], manifest["human_version"])
             self.assertEqual(archive.name, f"Kioku-Fastbar-v{manifest['version']}.ankiaddon")
             from src.settings_dialog import ADDON_VERSION

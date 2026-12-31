@@ -1,4 +1,4 @@
-# Kioku Fastbar v3.0.1-beta.14 — Configuration Guide
+# Kioku Fastbar v3.1.0-beta.1 — Configuration Guide
 
 > **Modification Notice (2026-12-29):** Kioku Fastbar (`kioku_fastbar`) is a modified fork of upstream *Fastbar with nightmode support* (`46611790`, v2.13). Changes in this release introduce a Qt 6 unified core engine with proxy `QAction`s (zero mutation of shared native actions), `schema_version: 2` Desktop/Mobile profiles, direct `meta.json` protection with revision-checked writes, non-destructive legacy `46611790` migration, native `theme_manager.night_mode` theming, Delete Note lifecycle/focus hardening, full 33-action ribbon with 3-transition View Cycle, touch-friendly `FastbarSettingsDialog`, and bundled license notices. Last modified: **2026-12-29**. Licensed under the **GNU Affero General Public License, version 3 or later** — see bundled `LICENSE__AGPL.txt`.
 
@@ -47,3 +47,7 @@ Every config write passes through `src/config.py:save_config(...)`, which reads 
   - If `meta.json` has a non-dictionary JSON root (e.g., `[]` or `null`), Anki itself can fail while loading add-ons; repair or remove `meta.json` externally.
   - If `meta.json` has a dictionary root and a non-dictionary `"config"`, Anki's Tools → Config check may raise or accept unexpected values. Use **Browser → View → Fastbar Settings...**, which bypasses `AddonsDialog` and `getConfig()` completely.
 - **Coexistence with `46611790`**: Fastbar v2.13 settings in `46611790/meta.json` are migrated once (read-only) into `kioku_fastbar`'s `desktop` profile when `kioku_fastbar`'s config is absent or empty. `46611790/meta.json` is never modified, and `profiles.mobile` always starts at clean v2 defaults.
+
+## GitHub updates
+
+Global settings `auto_update` (default true) and `update_channel` (default "stable", optional "dev") apply to both profiles. Dev includes newer stable releases. Save changes before checking manually from Tools. Automatic startup checks run at most every 12 hours. Restart to load installed updates.

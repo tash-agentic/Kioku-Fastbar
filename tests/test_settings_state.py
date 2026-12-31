@@ -1175,7 +1175,7 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
             _write_meta(root, PACKAGE_ID, {"config": default_config()})
             qt, state = _build_fake_qt_module()
             def exercise(_dlg: Any) -> None:
-                self.assertIn("Kioku Fastbar v3.0.1-beta.14", [label.text for label in state["labels"]])
+                self.assertIn("Kioku Fastbar v3.1.0-beta.1", [label.text for label in state["labels"]])
             state["dialog_exec_hook"] = exercise
             with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
                 open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
@@ -1326,7 +1326,7 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
 
             def _dialog_hook(_dlg: Any) -> None:
                 checkboxes = [cb for cb in state["checkboxes"] if not cb.deleted]
-                self.assertEqual(len(checkboxes), 4 if SHOW_PR4_CONTROLS else 3)
+                self.assertEqual(len(checkboxes), 5 if SHOW_PR4_CONTROLS else 4)
                 for cb in checkboxes:
                     with self.subTest(checkbox=cb.text), patch.object(cb, "rect", return_value=_Rect(), create=True):
                         self.assertTrue(cb.hitButton((0, 0)))
@@ -1700,6 +1700,11 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
                 start_density = density.currentData()
                 _assert_actions()
 
+                channel = _combo(["stable", "dev"])
+                channel.setCurrentIndex(channel.findData("dev"))
+                channel.currentIndexChanged.emit(channel.idx)
+                next(cb for cb in state["checkboxes"] if not cb.deleted and
+                     cb.text == "Automatically update Fastbar").toggled.emit(False)
                 mode.setCurrentIndex(mode.findData("desktop"))
                 mode.currentIndexChanged.emit(mode.idx)
                 _apply_kioku_host(dlg, overlap, 264, (8, 92, 10, 264))
@@ -1742,6 +1747,8 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
                 self.assertEqual(len(mgr.write_calls), 1)
                 saved = mgr.write_calls[0][1]
                 self.assertEqual(saved["profile_mode"], "desktop")
+                self.assertEqual(saved["update_channel"], "dev")
+                self.assertFalse(saved["auto_update"])
                 self.assertEqual(saved["profiles"]["mobile"]["density"], next_density)
                 self.assertEqual(saved["profiles"]["desktop"]["density"], "full_labels")
                 _assert_actions()

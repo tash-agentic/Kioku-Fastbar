@@ -1,5 +1,7 @@
 {
   "schema_version": 2,
+  "auto_update": true,
+  "update_channel": "stable",
   "profile_mode": "auto",
   "profiles": {
     "desktop": {
