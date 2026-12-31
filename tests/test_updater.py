@@ -49,6 +49,7 @@ class Updates(unittest.TestCase):
     def test_channels(self):
         releases = [
             dict(tag_name="v3.1.0-dev.9", prerelease=True),
+            None, {}, dict(tag_name=None), dict(tag_name=123),
             dict(tag_name="v3.1.0-dev.10", prerelease=True),
             dict(tag_name="v4.0.0", prerelease=True),
             dict(tag_name="v5.0.0", prerelease=False, draft=True),
@@ -131,6 +132,16 @@ class Updates(unittest.TestCase):
         for config in (None, [], {"update_channel": "other"}):
             self.meta.write_text(json.dumps({"config": config}))
             self.assertEqual(u.preferences(), (True, "stable"))
+
+    def test_invalid_root_or_flag_cannot_enable_background_install(self):
+        for root in (None, [], "bad"):
+            self.meta.write_text(json.dumps(root))
+            self.assertEqual(u.preferences(), (False, "stable"))
+        for flag in (None, 1, "false", []):
+            cfg = {"auto_update": flag}
+            self.meta.write_text(json.dumps({"config": cfg}))
+            self.assertEqual(u.preferences(), (False, "stable"))
+            self.assertFalse(config.normalize_config(cfg)["auto_update"])
 
     def test_busy_manual_check_gives_feedback(self):
         mw, utils = Mock(), Mock()

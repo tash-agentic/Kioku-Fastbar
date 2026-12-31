@@ -333,7 +333,7 @@ def normalize_config(raw_config: Any) -> dict[str, Any]:
     mobile_raw = raw_profiles.get("mobile") if isinstance(raw_profiles, dict) else None
     return {
         "schema_version": SCHEMA_VERSION,
-        "auto_update": raw_config.get("auto_update") is not False,
+        "auto_update": raw_config.get("auto_update", True) is True,
         "update_channel": "dev" if raw_config.get("update_channel") == "dev" else "stable",
         "profile_mode": profile_mode,
         "profiles": {

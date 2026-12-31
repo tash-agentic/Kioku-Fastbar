@@ -53,7 +53,11 @@ def candidate(channel, current):
     else:
         releases = json.loads(fetch(API + "?per_page=100", LIMIT))
     for release in releases:
-        tag = release.get("tag_name", "")
+        if not isinstance(release, dict):
+            continue
+        tag = release.get("tag_name")
+        if not isinstance(tag, str):
+            continue
         if release.get("draft") or not tag.startswith("v"):
             continue
         version = tag[1:]
@@ -154,7 +158,11 @@ def install(files):
 
 def preferences():
     meta = ROOT / "meta.json"
-    config = json.loads(meta.read_bytes()).get("config", {}) if meta.exists() else {}
+    data = json.loads(meta.read_bytes()) if meta.exists() else {}
+    if not isinstance(data, dict):
+        # An unreadable preference must not authorize a background install.
+        return False, "stable"
+    config = data.get("config", {})
     if not isinstance(config, dict):
         config = {}
     channel = "dev" if config.get("update_channel") == "dev" else "stable"
