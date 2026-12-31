@@ -46,6 +46,12 @@ class Updates(unittest.TestCase):
         self.assertFalse(cfg["auto_update"])
         self.assertEqual(cfg["update_channel"], "dev")
 
+    def test_unexpected_response_is_not_a_successful_check(self):
+        for channel, response in (("dev", {}), ("dev", None), ("stable", []), ("stable", {})):
+            with patch.object(u, "fetch", return_value=json.dumps(response)):
+                with self.assertRaises(ValueError):
+                    u.candidate(channel, "3.0.0")
+
     def test_channels(self):
         releases = [
             dict(tag_name="v3.1.0-dev.9", prerelease=True),
@@ -162,7 +168,8 @@ class Updates(unittest.TestCase):
             launch.assert_called_with(mw, manual=True)
         with patch.object(u, "check", side_effect=OSError), patch.object(u.threading, "Thread") as thread:
             u.launch(mw)
-            thread.call_args.kwargs["target"]()
+            with self.assertLogs(u.__name__, level="DEBUG"):
+                thread.call_args.kwargs["target"]()
             self.assertFalse(u.LOCK.locked())
             mw.taskman.run_on_main.assert_not_called()
 

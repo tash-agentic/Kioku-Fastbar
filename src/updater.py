@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -49,9 +50,14 @@ def fetch(url, limit):
 def candidate(channel, current):
     best = current
     if channel == "stable":
-        releases = [json.loads(fetch(API + "/latest", LIMIT))]
+        latest = json.loads(fetch(API + "/latest", LIMIT))
+        if not isinstance(latest, dict) or not isinstance(latest.get("tag_name"), str):
+            raise ValueError("Unexpected latest release")
+        releases = [latest]
     else:
         releases = json.loads(fetch(API + "?per_page=100", LIMIT))
+        if not isinstance(releases, list):
+            raise ValueError("Unexpected release list")
     for release in releases:
         if not isinstance(release, dict):
             continue
@@ -212,6 +218,7 @@ def launch(mw, manual=False, ready=None):
                 ready.wait()  # Never replace modules during the initial UI import.
             message = check(manual)
         except Exception:
+            logging.getLogger(__name__).debug("Fastbar update check failed", exc_info=True)
             message = "Could not update Fastbar. Try again after restarting."
         finally:
             LOCK.release()
