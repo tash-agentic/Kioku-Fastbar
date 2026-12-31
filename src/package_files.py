@@ -1,9 +1,8 @@
-ADDON_VERSION = "3.1.0-beta.1"
-
 ALLOWLIST: tuple[str, ...] = (
     "__init__.py",
     "updater.py",
     "package_files.py",
+    "version.txt",
     "fastbar.py",
     "config.py",
     "platform.py",

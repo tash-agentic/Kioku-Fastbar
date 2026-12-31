@@ -23,6 +23,7 @@ class Updates(unittest.TestCase):
         self.root.mkdir()
         self.enterContext(patch.object(u, "ROOT", self.root))
         self.meta = self.root / "meta.json"
+        (self.root / "version.txt").write_text("3.0.0")
 
     def build(self, version):
         package = release("v" + version, self.root.parent / "dist")
@@ -39,7 +40,7 @@ class Updates(unittest.TestCase):
             with patch.object(u, "fetch", side_effect=assets):
                 u.install(u.download(version))
             self.assertEqual(self.meta.read_bytes(), settings)
-            self.assertIn(version, (self.root / "package_files.py").read_text(encoding="utf8"))
+            self.assertIn(version, (self.root / "version.txt").read_text(encoding="utf8"))
             self.assertEqual(json.loads((self.root / "manifest.json").read_bytes())["version"], version)
         cfg = config.normalize_config({"auto_update": False, "update_channel": "dev"})
         self.assertFalse(cfg["auto_update"])
@@ -104,6 +105,16 @@ class Updates(unittest.TestCase):
             self.assertEqual((self.root / name).read_bytes(), b"original")
         self.assertFalse((self.root / ".fastbar-rollback").exists())
 
+    def test_interrupted_boot_reads_restored_version_without_manifest(self):
+        journal = self.root / ".fastbar-rollback" / "old"
+        journal.mkdir(parents=True)
+        (journal / "version.txt").write_text("3.0.0")
+        (self.root / "version.txt").write_text("3.1.0")
+        u.recover()
+        with patch.object(u, "candidate", return_value="3.0.0") as select:
+            u.check(True)
+            select.assert_called_once_with("stable", "3.0.0")
+
     def test_throttle_opt_out_and_manual(self):
         with patch.object(u, "candidate", side_effect=lambda channel, current: current) as select:
             u.check(False)
@@ -114,12 +125,12 @@ class Updates(unittest.TestCase):
             u.check(False)
             self.assertEqual(select.call_count, 1)
             u.check(True)
-            select.assert_called_with("dev", u.ADDON_VERSION)
+            select.assert_called_with("dev", "3.0.0")
 
     def test_menu_and_silent_failure(self):
         mw = Mock()
         with patch.object(u, "launch") as launch:
-            u.start(mw)
+            u.start(mw, Mock())
             menu = mw.form.menuTools.addAction
             menu.assert_called_once_with("Check for Updates (Kioku Fastbar)")
             menu.return_value.triggered.connect.call_args.args[0](False)
@@ -135,11 +146,16 @@ class Updates(unittest.TestCase):
         ui = Mock()
         ui.init_addon.side_effect = RuntimeError("UI")
         with patch.dict(sys.modules, {"aqt": Mock()}), patch.object(src, "fastbar", ui, create=True), \
-                patch.object(u, "start", side_effect=lambda mw: calls.append("start")), \
+                patch.object(u, "start", side_effect=lambda mw, ready: calls.append(ready)), \
                 patch("traceback.print_exc"):
             importlib.reload(src)
-            self.assertEqual(calls, ["start"])
+            self.assertTrue(calls[0].is_set())
             ui.init_addon.assert_called_once()
-            u.start.side_effect = RuntimeError("updater")
+            ui.init_addon.side_effect = lambda: self.assertFalse(calls[-1].is_set())
             importlib.reload(src)
-            self.assertEqual(ui.init_addon.call_count, 2)
+            self.assertTrue(calls[-1].is_set())
+            u.start.side_effect = RuntimeError("updater")
+            ui.init_addon.side_effect = None
+            with self.assertLogs("src", level="ERROR"):
+                importlib.reload(src)
+            self.assertEqual(ui.init_addon.call_count, 3)

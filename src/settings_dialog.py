@@ -47,7 +47,7 @@ from .config import (
 )
 from .platform import detect_environment, resolve_profile
 
-from .package_files import ADDON_VERSION
+ADDON_VERSION = Path(__file__).with_name("version.txt").read_text(encoding="ascii").strip()
 
 # PR 4: Bottom placement and Keyboard Auto-Hide UI controls enabled.
 SHOW_PR4_CONTROLS: bool = True

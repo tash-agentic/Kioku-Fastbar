@@ -98,7 +98,7 @@ def release(tag: str, dist_dir: Path = DIST_DIR) -> Path:
             target = stage / name
             target.parent.mkdir(parents=True, exist_ok=True)
             data = (SRC_DIR / name).read_bytes()
-            if name in {"manifest.json", "package_files.py", "config.md", "fastbar.py"}:
+            if name in {"manifest.json", "version.txt", "config.md", "fastbar.py"}:
                 if source.encode() not in data:
                     raise ValueError(f"Missing version in {name}")
                 data = data.replace(source.encode(), version.encode())

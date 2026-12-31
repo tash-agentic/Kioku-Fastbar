@@ -15,7 +15,7 @@ import time
 import urllib.request
 import zipfile
 
-from .package_files import ADDON_VERSION, ALLOWLIST
+from .package_files import ALLOWLIST
 
 ROOT = Path(__file__).resolve().parent
 REPO = "tash-agentic/Kioku-Fastbar"
@@ -83,7 +83,8 @@ def download(version):
                 raise ValueError("Archive link")
         files = {name: archive.read(name) for name in ALLOWLIST}
     manifest = json.loads(files["manifest.json"])
-    if (manifest["package"] != "kioku_fastbar" or
+    if (files["version.txt"].decode("ascii").strip() != version or
+            manifest["package"] != "kioku_fastbar" or
             manifest["version"] != version or manifest["human_version"] != version):
         raise ValueError("Wrong package or version")
     for name, data in files.items():
@@ -168,8 +169,9 @@ def check(manual):
     stamp.touch()
     if target(".fastbar-rollback").exists():
         raise RuntimeError("Restart to recover previous installation")
-    manifest = ROOT / "manifest.json"
-    current = json.loads(manifest.read_bytes())["version"] if manifest.exists() else ADDON_VERSION
+    # Desktop installers may consume manifest.json. Read the restored version
+    # from disk after recovery, never from a module cached during bootstrap.
+    current = (ROOT / "version.txt").read_text(encoding="ascii").strip()
     version = candidate(channel, current)
     if version == current:
         return "No newer Fastbar release available."
@@ -180,12 +182,14 @@ def check(manual):
     return f"Fastbar {version} installed. Restart to finish."
 
 
-def launch(mw, manual=False):
+def launch(mw, manual=False, ready=None):
     if not LOCK.acquire(blocking=False):
         return
 
     def worker():
         try:
+            if ready is not None:
+                ready.wait()  # Never replace modules during the initial UI import.
             message = check(manual)
         except Exception:
             message = "Could not update Fastbar. Try again after restarting."
@@ -205,8 +209,8 @@ def launch(mw, manual=False):
         raise
 
 
-def start(mw):
+def start(mw, ready):
     recover()
-    launch(mw)
+    launch(mw, ready=ready)
     action = mw.form.menuTools.addAction("Check for Updates (Kioku Fastbar)")
     action.triggered.connect(lambda *_: launch(mw, manual=True))

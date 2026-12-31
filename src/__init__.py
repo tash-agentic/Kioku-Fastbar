@@ -15,12 +15,18 @@ def _has_anki_runtime() -> bool:
 
 
 if _has_anki_runtime():
+    ready = None
     try:
+        import threading
         from . import updater
 
-        updater.start(sys.modules["aqt"].mw)
+        ready = threading.Event()
+
+        updater.start(sys.modules["aqt"].mw, ready)
     except Exception:
-        pass  # Offline or incompatible hosts must still load Fastbar.
+        import logging
+
+        logging.getLogger(__name__).exception("Fastbar update bootstrap failed")
 
     try:
         from . import fastbar
@@ -31,3 +37,6 @@ if _has_anki_runtime():
         import traceback
 
         traceback.print_exc()
+    finally:
+        if ready is not None:
+            ready.set()
