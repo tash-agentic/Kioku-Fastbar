@@ -15,6 +15,28 @@ def _has_anki_runtime() -> bool:
 
 
 if _has_anki_runtime():
-    from . import fastbar
+    ready = None
+    try:
+        import threading
+        from . import updater
 
-    fastbar.init_addon()
+        ready = threading.Event()
+
+        updater.start(sys.modules["aqt"].mw, ready)
+    except Exception:
+        import logging
+
+        logging.getLogger(__name__).exception("Fastbar update bootstrap failed")
+
+    try:
+        from . import fastbar
+
+        fastbar.init_addon()
+    except Exception:
+        # Let the host finish startup so the repair worker can run.
+        import traceback
+
+        traceback.print_exc()
+    finally:
+        if ready is not None:
+            ready.set()

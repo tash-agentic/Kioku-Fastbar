@@ -9,8 +9,10 @@ the contents of ``src/`` (no ``src/`` prefix) using an explicit allowlist.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
+import runpy
 import tempfile
 import zipfile
 from pathlib import Path
@@ -19,29 +21,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
 DIST_DIR = REPO_ROOT / "dist"
 
-ALLOWLIST: tuple[str, ...] = (
-    "__init__.py",
-    "fastbar.py",
-    "config.py",
-    "platform.py",
-    "actions.py",
-    "toolbar.py",
-    "settings_dialog.py",
-    "manifest.json",
-    "config.json",
-    "config.md",
-    "LICENSE__AGPL.txt",
-    "qtawesome/__init__.py",
-    "qtawesome/_version.py",
-    "qtawesome/animation.py",
-    "qtawesome/iconic_font.py",
-    "qtawesome/LICENSE__qtawesome.txt",
-    "qtawesome/fonts/fontawesome4.7-webfont.ttf",
-    "qtawesome/fonts/fontawesome4.7-webfont-charmap.json",
-    "qtawesome/fonts/elusiveicons-webfont.ttf",
-    "qtawesome/fonts/elusiveicons-webfont-charmap.json",
-    "qtawesome/fonts/LICENSE__OFL.txt",
-)
+# Read the same file list as the updater without importing the add-on.
+ALLOWLIST = runpy.run_path(str(SRC_DIR / "package_files.py"))["ALLOWLIST"]
 
 FORBIDDEN_PREFIXES: tuple[str, ...] = (
     "AnKing/",
@@ -58,13 +39,16 @@ FORBIDDEN_NAMES: frozenset[str] = frozenset({".DS_Store", "Thumbs.db", "meta.jso
 FORBIDDEN_SUFFIXES: tuple[str, ...] = (".pyc", ".pyo")
 
 
+NUMBER = r"(?:0|[1-9][0-9]*)"
+BASE_VERSION = rf"{NUMBER}\.{NUMBER}\.{NUMBER}"
+
+
 def resolve_version(manifest_path: Path) -> str:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     version = manifest.get("version")
-    number = r"(?:0|[1-9][0-9]*)"
     if (not isinstance(version, str) or version != manifest.get("human_version")
-            or not re.fullmatch(rf"{number}\.{number}\.{number}(?:-beta\.[1-9][0-9]*)?", version)):
-        raise ValueError("Expected matching X.Y.Z or X.Y.Z-beta.N versions")
+            or not re.fullmatch(rf"{BASE_VERSION}(?:-(?:beta|dev)\.[1-9][0-9]*)?", version)):
+        raise ValueError("Expected matching X.Y.Z or numbered beta/dev versions")
     return version
 
 
@@ -105,11 +89,43 @@ def deliver_for_testing(folder: Path) -> Path:
     return folder / archive.name
 
 
+def release(tag: str, dist_dir: Path = DIST_DIR) -> Path:
+    """Validate the entire tag before stamping an isolated copy of the payload."""
+    if not re.fullmatch(rf"v{BASE_VERSION}(?:-dev\.[1-9][0-9]*)?", tag):
+        raise ValueError("Invalid release tag")
+    version = tag[1:]
+    source = resolve_version(SRC_DIR / "manifest.json")
+    with tempfile.TemporaryDirectory() as tmp:
+        stage = Path(tmp) / "src"
+        for name in ALLOWLIST:
+            target = stage / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            data = (SRC_DIR / name).read_bytes()
+            if name in {"manifest.json", "version.txt", "config.md", "fastbar.py"}:
+                if source.encode() not in data:
+                    raise ValueError(f"Missing version in {name}")
+                data = data.replace(source.encode(), version.encode())
+            target.write_bytes(data)
+        package = build_package(src_dir=stage, dist_dir=Path(tmp))
+        data = package.read_bytes()
+    dist_dir.mkdir(parents=True, exist_ok=True)
+    asset = dist_dir / "kioku-fastbar.ankiaddon"
+    asset.write_bytes(data)
+    (dist_dir / (asset.name + ".sha256")).write_bytes(
+        f"{hashlib.sha256(data).hexdigest()}  {asset.name}\n".encode("ascii")
+    )
+    return asset
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--testing", action="store_true", help="Create a new single-file testing folder")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--tag")
+    mode.add_argument("--testing", action="store_true", help="Create a new single-file testing folder")
     args = parser.parse_args()
-    if args.testing:
+    if args.tag is not None:
+        out = release(args.tag)
+    elif args.testing:
         version = resolve_version(SRC_DIR / "manifest.json")
         out = deliver_for_testing(DIST_DIR / "Testing" / version)
     else:
