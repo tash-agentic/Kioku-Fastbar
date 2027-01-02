@@ -5,12 +5,23 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
 
-from tools.package_addon import ALLOWLIST, FORBIDDEN_NAMES, FORBIDDEN_PREFIXES, FORBIDDEN_SUFFIXES, build_package
+from tools.package_addon import (
+    ALLOWLIST,
+    FORBIDDEN_NAMES,
+    FORBIDDEN_PREFIXES,
+    FORBIDDEN_SUFFIXES,
+    build_package,
+    compute_nightly_tag,
+    release,
+    resolve_version,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -45,10 +56,10 @@ class TestPackageAddonB5(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "manifest.json"
-            for version in ("3.0.1", "3.0.1-beta.14", "3.1.0-dev.1"):
+            for version in ("3.0.1", "3.0.1-beta.14", "3.1.0-dev.1", "3.1.0-nightly.1"):
                 path.write_text(json.dumps(dict(version=version, human_version=version)), encoding="utf-8")
                 self.assertEqual(resolve_version(path), version)
-            for version in ("3.0", "3.0.1-beta.0", "3.0.1-beta.01", "../3.0.1", None):
+            for version in ("3.0", "3.0.1-beta.0", "3.0.1-beta.01", "3.1.0-nightly.0", "3.1.0-nightly.01", "../3.0.1", None):
                 path.write_text(json.dumps(dict(version=version, human_version=version)), encoding="utf-8")
                 with self.assertRaises(ValueError):
                     resolve_version(path)
@@ -126,6 +137,106 @@ class TestPackageAddonB5(unittest.TestCase):
                 self.assertIn("Kioku Fastbar", doc)
                 self.assertIn("LICENSE__AGPL.txt", doc)
                 self.assertIn("LICENSE__OFL.txt", doc)
+
+
+class TestNightlyPackaging(unittest.TestCase):
+    def test_resolve_version_accepts_numbered_nightly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            path.write_text(
+                json.dumps(dict(version="3.1.0-nightly.4", human_version="3.1.0-nightly.4")),
+                encoding="utf-8",
+            )
+            self.assertEqual(resolve_version(path), "3.1.0-nightly.4")
+            path.write_text(
+                json.dumps(dict(version="3.1.0-nightly.0", human_version="3.1.0-nightly.0")),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                resolve_version(path)
+
+    def test_nightly_release_stamps_payload_and_writes_checksum(self) -> None:
+        source = resolve_version(REPO_ROOT / "src" / "manifest.json")
+        tag = "v3.1.0-nightly.3"
+        version = tag[1:]
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp)
+            asset = release(tag, dist)
+            self.assertEqual(asset, dist / "kioku-fastbar.ankiaddon")
+            data = asset.read_bytes()
+            checksum = (dist / "kioku-fastbar.ankiaddon.sha256").read_bytes()
+            digest = hashlib.sha256(data).hexdigest()
+            self.assertEqual(checksum, f"{digest}  kioku-fastbar.ankiaddon\n".encode("ascii"))
+            with zipfile.ZipFile(asset) as zf:
+                manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+                self.assertEqual(manifest["version"], version)
+                self.assertEqual(manifest["human_version"], version)
+                for name in ("manifest.json", "version.txt", "config.md", "fastbar.py"):
+                    expected = (REPO_ROOT / "src" / name).read_bytes().replace(
+                        source.encode(), version.encode()
+                    )
+                    self.assertEqual(zf.read(name), expected)
+            with self.assertRaises(ValueError):
+                release("v3.1.0-nightly.0", dist)
+
+    def test_compute_nightly_tag_bumps_past_released_stable_versions(self) -> None:
+        self.assertEqual(compute_nightly_tag("3.1.0-beta.4", 7), "v3.1.0-nightly.7")
+        self.assertEqual(
+            compute_nightly_tag("3.1.0", 8, existing_tags=("v3.1.0",)),
+            "v3.1.1-nightly.8",
+        )
+        self.assertEqual(
+            compute_nightly_tag("3.1.0", 9, existing_tags=("v3.1.0", "v3.1.1")),
+            "v3.1.2-nightly.9",
+        )
+
+    def test_compute_nightly_tag_ranks_above_gapped_or_newer_stable_releases(self) -> None:
+        self.assertEqual(
+            compute_nightly_tag("3.1.0-beta.4", 12, existing_tags=("v3.1.0", "v3.1.2")),
+            "v3.1.3-nightly.12",
+        )
+        self.assertEqual(
+            compute_nightly_tag("3.1.0-beta.4", 13, existing_tags=("v3.2.0",)),
+            "v3.2.1-nightly.13",
+        )
+        self.assertEqual(
+            compute_nightly_tag("3.1.0-beta.4", 14, existing_tags=("v4.0.0",)),
+            "v4.0.1-nightly.14",
+        )
+        self.assertEqual(
+            compute_nightly_tag(
+                "3.1.0-beta.4",
+                15,
+                existing_tags=("v5.0.0-nightly.1", "v5.0.0-beta.1"),
+            ),
+            "v3.1.0-nightly.15",
+        )
+
+    def test_compute_nightly_tag_rejects_invalid_run_numbers(self) -> None:
+        for run_number in (0, -1, True):
+            with self.assertRaises(ValueError):
+                compute_nightly_tag("3.1.0-beta.4", run_number)
+
+    def test_compute_nightly_tag_cli_prints_only_the_tag(self) -> None:
+        version = resolve_version(REPO_ROOT / "src" / "manifest.json")
+        expected = compute_nightly_tag(version, 12, ())
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "tools" / "package_addon.py"),
+                "--compute-nightly-tag",
+                "12",
+                "--existing-tags",
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, expected + "\n")
+        self.assertEqual(proc.stderr, "")
 
 
 if __name__ == "__main__":

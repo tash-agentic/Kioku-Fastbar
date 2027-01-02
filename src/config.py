@@ -334,7 +334,7 @@ def normalize_config(raw_config: Any) -> dict[str, Any]:
     return {
         "schema_version": SCHEMA_VERSION,
         "auto_update": raw_config.get("auto_update", True) is True,
-        "update_channel": "dev" if raw_config.get("update_channel") == "dev" else "stable",
+        "update_channel": "nightly" if raw_config.get("update_channel") in ("nightly", "dev") else "stable",
         "profile_mode": profile_mode,
         "profiles": {
             "desktop": normalize_profile(desktop_raw, "desktop"),

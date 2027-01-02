@@ -12,7 +12,6 @@ import shutil
 import stat
 import tempfile
 import threading
-import time
 import urllib.request
 import zipfile
 
@@ -22,11 +21,10 @@ ROOT = Path(__file__).resolve().parent
 REPO = "tash-agentic/Kioku-Fastbar"
 API = f"https://api.github.com/repos/{REPO}/releases"
 ASSET = "kioku-fastbar.ankiaddon"
-INTERVAL = 12 * 3600
 LIMIT = 8 * 1024 * 1024
 LOCK = threading.Lock()
 NUMBER = r"(0|[1-9][0-9]*)"
-VERSION = re.compile(rf"{NUMBER}\.{NUMBER}\.{NUMBER}(?:-(beta|dev)\.([1-9][0-9]*))?")
+VERSION = re.compile(rf"{NUMBER}\.{NUMBER}\.{NUMBER}(?:-(beta|dev|nightly)\.([1-9][0-9]*))?")
 
 
 def rank(version):
@@ -35,7 +33,7 @@ def rank(version):
         raise ValueError("Invalid version")
     major, minor, patch, channel, sequence = match.groups()
     return (int(major), int(minor), int(patch),
-            {"beta": 0, "dev": 1, None: 2}[channel], int(sequence or 0))
+            {"beta": 0, "dev": 1, "nightly": 2, None: 3}[channel], int(sequence or 0))
 
 
 def fetch(url, limit):
@@ -67,10 +65,22 @@ def candidate(channel, current):
         if release.get("draft") or not tag.startswith("v"):
             continue
         version = tag[1:]
-        if not VERSION.fullmatch(version) or "-beta." in version:
+        match = VERSION.fullmatch(version)
+        if not match:
             continue
-        dev = "-dev." in version
-        if release.get("prerelease") is not dev or (dev and channel != "dev"):
+        kind = match.group(4)
+        if channel == "stable":
+            if kind is not None or release.get("prerelease") is not False:
+                continue
+        elif kind in ("beta", "dev"):
+            continue
+        elif kind is None:
+            if release.get("prerelease") is not False:
+                continue
+        elif kind == "nightly":
+            if release.get("prerelease") is not True:
+                continue
+        else:
             continue
         if rank(version) > rank(best):
             best = version
@@ -171,19 +181,15 @@ def preferences():
     config = data.get("config", {})
     if not isinstance(config, dict):
         config = {}
-    channel = "dev" if config.get("update_channel") == "dev" else "stable"
+    raw_channel = config.get("update_channel")
+    channel = "nightly" if raw_channel in ("nightly", "dev") else "stable"
     return config.get("auto_update", True) is True, channel
 
 
 def check(manual):
     enabled, channel = preferences()
     if not manual and not enabled:
-        return
-    stamp = target(".fastbar-last-check")
-    now = time.time()
-    if not manual and stamp.exists() and 0 <= now - stamp.stat().st_mtime < INTERVAL:
-        return
-    stamp.touch()
+        return None
     if target(".fastbar-rollback").exists():
         raise RuntimeError("Restart to recover previous installation")
     # Desktop installers may consume manifest.json. Read the restored version
@@ -223,6 +229,8 @@ def launch(mw, manual=False, ready=None):
         finally:
             LOCK.release()
         if manual:
+            notify(message)
+        elif isinstance(message, str) and message.startswith("Fastbar ") and message.endswith(" installed. Restart to finish."):
             notify(message)
 
     try:

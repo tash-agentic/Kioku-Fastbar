@@ -220,6 +220,12 @@ def _production_fastbar_env(
         def setFocus(self) -> None:
             self.focused = True
 
+        def hide(self) -> None:
+            self.visible = False
+
+        def show(self) -> None:
+            self.visible = True
+
         def setAccessibleName(self, name: str) -> None:
             self.accessible_name = name
 
@@ -357,6 +363,36 @@ def _production_fastbar_env(
 
         def setWidget(self, widget: Any) -> None:
             self.content_widget = widget
+
+        def viewport(self) -> Any:
+            return self
+
+        def verticalScrollBar(self) -> Any:
+            return types.SimpleNamespace(value=lambda: 0, setValue=lambda _v: None)
+
+        def ensureWidgetVisible(self, _widget: Any) -> None:
+            pass
+
+    class _FakeTabWidget(_FakeWidget):
+        def __init__(self, parent: Any = None) -> None:
+            super().__init__(parent)
+            self.tabs: list[tuple[Any, str]] = []
+            self._idx = 0
+
+        def addTab(self, widget: Any, title: str) -> None:
+            self.tabs.append((widget, title))
+
+        def setCurrentIndex(self, idx: int) -> None:
+            self._idx = idx
+
+        def currentIndex(self) -> int:
+            return self._idx
+
+        def setUsesScrollButtons(self, value: bool) -> None:
+            self.uses_scroll_buttons = bool(value)
+
+        def tabBar(self) -> Any:
+            return self
 
     class _FakeButtonBox:
         class ButtonRole:
@@ -525,6 +561,7 @@ def _production_fastbar_env(
     aqt_qt_mod.QPlainTextEdit = _FakePlainTextEdit  # type: ignore[attr-defined]
     aqt_qt_mod.QPushButton = _FakeButton  # type: ignore[attr-defined]
     aqt_qt_mod.QScrollArea = _FakeScrollArea  # type: ignore[attr-defined]
+    aqt_qt_mod.QTabWidget = _FakeTabWidget  # type: ignore[attr-defined]
     aqt_qt_mod.QSize = lambda w, h: (w, h)  # type: ignore[attr-defined]
     aqt_qt_mod.QSizePolicy = types.SimpleNamespace(  # type: ignore[attr-defined]
         Policy=types.SimpleNamespace(Expanding="Expanding", Fixed="Fixed", Ignored="Ignored", Minimum="Minimum"),
@@ -614,6 +651,8 @@ class TestSchemaAndManifest(unittest.TestCase):
     def test_shipped_defaults_and_active_config_preservation(self) -> None:
         cfg = default_config()
         self.assertEqual(cfg["profile_mode"], "auto")
+        self.assertTrue(cfg["auto_update"])
+        self.assertEqual(cfg["update_channel"], "stable")
         for pname in ("desktop", "mobile"):
             self.assertFalse(cfg["profiles"][pname]["keyboard_auto_hide"])
 
@@ -680,6 +719,29 @@ class TestLicenseCoverageB5(unittest.TestCase):
             self.assertIn("LICENSE__OFL.txt", text)
             self.assertIn("version 3 or later", text)
         self.assertNotIn("/_addons/46611790/AnKing/", config_md)
+        self.assertIn("General", config_md)
+        self.assertIn("Appearance", config_md)
+        self.assertIn("Groups", config_md)
+        self.assertIn("Order", config_md)
+        self.assertIn("Nightly", config_md)
+        self.assertIn("every app startup", config_md)
+
+
+class TestUpdateChannelNormalization(unittest.TestCase):
+    def test_defaults_legacy_dev_and_invalid_channels(self) -> None:
+        self.assertEqual(default_config()["update_channel"], "stable")
+        self.assertTrue(default_config()["auto_update"])
+        self.assertEqual(normalize_config({"update_channel": "nightly"})["update_channel"], "nightly")
+        self.assertEqual(normalize_config({"update_channel": "dev"})["update_channel"], "nightly")
+        self.assertEqual(normalize_config({"update_channel": "stable"})["update_channel"], "stable")
+        for raw in ("other", "Dev", "NIGHTLY", "", None, 1, True, ["nightly"]):
+            self.assertEqual(normalize_config({"update_channel": raw})["update_channel"], "stable", f"raw={raw!r}")
+
+    def test_auto_update_requires_strict_true(self) -> None:
+        self.assertTrue(normalize_config({})["auto_update"])
+        self.assertTrue(normalize_config({"auto_update": True})["auto_update"])
+        for flag in (False, None, 1, "false", [], "true"):
+            self.assertFalse(normalize_config({"auto_update": flag})["auto_update"], f"flag={flag!r}")
 
 
 class TestClassificationAndHostBoundariesS2(unittest.TestCase):
