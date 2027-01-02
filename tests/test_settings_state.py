@@ -1871,11 +1871,27 @@ class TestTabbedSettingsDialog(unittest.TestCase):
                 hint = next(lbl for lbl in state["labels"] if not lbl.deleted and lbl.text == UPDATE_CHANNEL_STABLE_HINT)
                 self.assertTrue(hint.word_wrap)
                 self.assertNotIn("!important", hint.style)
+                check_btn = next(b for b in state["buttons"] if not b.deleted and b.text == "Check for Updates")
+                self.assertTrue(check_btn.enabled)
+                self.assertGreaterEqual(check_btn.min_height, TOUCH_MIN_HEIGHT_PT)
+                # Switch to Nightly in the dialog and tap Check for Updates directly.
+                channel.setCurrentIndex(channel.findData("nightly"))
+                channel.currentIndexChanged.emit(channel.idx)
+                check_btn.clicked.emit()
+                self.assertEqual(checked_channels, ["nightly"])
+                status_texts = [lbl.text for lbl in state["labels"] if not lbl.deleted]
+                self.assertIn("No newer Fastbar release available.", status_texts)
+
+            checked_channels: list[str] = []
+
+            def _fake_check(ch: str, report: Any) -> None:
+                checked_channels.append(ch)
+                report("No newer Fastbar release available.")
 
             qt, state = _build_fake_qt_module()
             state["dialog_exec_hook"] = exercise
             with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
-                open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
+                open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID, on_check_updates=_fake_check)
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
