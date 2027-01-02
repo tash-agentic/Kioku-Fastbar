@@ -35,6 +35,7 @@ from src.config import (
 )
 from src.platform import EnvironmentInfo
 from src.settings_dialog import (
+    HINT_LABEL_QSS,
     ORDER_MOVE_BTN_WIDTH_PT,
     ORDER_MOVE_DOWN_ACCESSIBLE_NAME,
     ORDER_MOVE_DOWN_TEXT,
@@ -45,7 +46,6 @@ from src.settings_dialog import (
     PREVIEW_MAX_WIDTH_PT,
     SETTINGS_TAB_TITLES,
     SHOW_PR4_CONTROLS,
-    TOUCH_MIN_HEIGHT_PT,
     UPDATE_CHANNEL_STABLE_HINT,
     SettingsDialogController,
     clear_layout_recursive,
@@ -588,8 +588,8 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
         def addLayout(self, lay: Any, *_args: Any) -> None:
             self.items.append(_LayoutItem(layout=lay))
 
-        def addStretch(self, *_args: Any) -> None:
-            pass
+        def addStretch(self, stretch: int = 0) -> None:
+            self.stretch_count = getattr(self, "stretch_count", 0) + 1
 
         def count(self) -> int:
             return len(self.items)
@@ -835,14 +835,22 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
         def hidePopup(self) -> None:
             self.popup_open = False
 
+    class QFrame:
+        class Shape:
+            NoFrame = "NoFrame"
+
     class QScrollArea(QWidget):
         def __init__(self, parent: Any = None) -> None:
             super().__init__(parent)
             self.widget_resizable = False
             self.horizontal_policy: Any = None
+            self.frame_shape: Any = None
             self.content_widget: Any = None
             self._vbar_value = 0
             state["scrolls"].append(self)
+
+        def setFrameShape(self, shape: Any) -> None:
+            self.frame_shape = shape
 
         def setWidgetResizable(self, v: bool) -> None:
             self.widget_resizable = bool(v)
@@ -985,6 +993,7 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
         "QCheckBox": QCheckBox,
         "QComboBox": QComboBox,
         "QDialog": QDialog,
+        "QFrame": QFrame,
         "QGridLayout": QGridLayout,
         "QHBoxLayout": QHBoxLayout,
         "QLabel": QLabel,
@@ -1244,8 +1253,8 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
                 open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
 
     def test_bounded_dialog_size_and_order_row_budget(self) -> None:
-        self.assertGreaterEqual(TOUCH_MIN_HEIGHT_PT, 44)
-        self.assertGreaterEqual(ORDER_MOVE_BTN_WIDTH_PT, 44)
+        self.assertGreater(ORDER_MOVE_BTN_WIDTH_PT, 0)
+        self.assertLessEqual(ORDER_MOVE_BTN_WIDTH_PT, 36)
         self.assertLessEqual(estimate_order_row_min_width_pt(), PHONE_MIN_WIDTH_PT)
 
         for screen_w, screen_h in ((375, 667), (390, 844), (430, 932), (1920, 1080)):
@@ -1372,7 +1381,7 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
                     self.assertEqual(seen, [expected], name)
 
     def test_checkbox_hit_area_reaches_all_row_edges(self) -> None:
-        width, height = 300, TOUCH_MIN_HEIGHT_PT
+        width, height = 300, 24
 
         class _Rect:
             def contains(self, point: tuple[int, int]) -> bool:
@@ -1434,11 +1443,19 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
                 for scroll in state["scrolls"]:
                     self.assertTrue(scroll.widget_resizable)
                     self.assertEqual(scroll.horizontal_policy, "ScrollBarAlwaysOff")
+                    self.assertEqual(scroll.frame_shape, "NoFrame")
                     self.assertEqual(scroll.min_width, 0)
+                    self.assertGreaterEqual(getattr(scroll.content_widget.layout(), "stretch_count", 0), 1)
+                self.assertEqual(tabs.style, "")
                 self.assertTrue(all(lbl.word_wrap for lbl in state["labels"] if not lbl.deleted))
-                self.assertTrue(all(b.min_height >= 44 for b in _active_buttons(dlg)))
-                self.assertTrue(all(c.min_height >= 44 for c in _active_combos(dlg)))
-                self.assertTrue(all(cb.min_height >= 44 for cb in _active_checks(dlg)))
+                # Compact native controls: no forced 44pt minimum heights.
+                self.assertTrue(all(b.min_height is None for b in _active_buttons(dlg)))
+                self.assertTrue(all(c.min_height is None for c in _active_combos(dlg)))
+                self.assertTrue(all(cb.min_height is None for cb in _active_checks(dlg)))
+                save_btn_initial = next(b for b in _active_buttons(dlg) if b.text == "Save")
+                self.assertTrue(save_btn_initial.is_default)
+                for other in ("Apply", "Reload", "Cancel"):
+                    self.assertFalse(next(b for b in _active_buttons(dlg) if b.text == other).auto_default)
 
                 # Every Toolbar Order row card uses QVBoxLayout(word-wrapped QLabel, QHBoxLayout controls).
                 order_scroll = tabs.widget(SETTINGS_TAB_TITLES.index("Order"))
@@ -1560,8 +1577,8 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
                 replace_btn = next(b for b in pv_btns if b.text == "Replace with Defaults")
                 self.assertTrue(cancel_btn.is_default)
                 self.assertFalse(replace_btn.is_default)
-                self.assertGreaterEqual(cancel_btn.min_height, 44)
-                self.assertGreaterEqual(replace_btn.min_height, 44)
+                self.assertIsNone(cancel_btn.min_height)
+                self.assertIsNone(replace_btn.min_height)
                 preview.reject()
 
             def _dialog_hook(dlg: Any) -> None:
@@ -1573,7 +1590,7 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
                 )
                 self.assertEqual(replace_btn.min_width, 0)
                 self.assertEqual(replace_btn.size_policy[0], "Ignored")
-                self.assertGreaterEqual(replace_btn.min_height, 44)
+                self.assertIsNone(replace_btn.min_height)
                 inner_lbl = replace_btn.layout().items[0].widget()
                 self.assertTrue(inner_lbl.word_wrap)
                 self.assertEqual(inner_lbl.min_width, 0)
@@ -1604,12 +1621,12 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
                 for btn in up_btns:
                     self.assertEqual(btn.accessible_name, ORDER_MOVE_UP_ACCESSIBLE_NAME)
                     self.assertEqual(btn.tool_tip, ORDER_MOVE_UP_ACCESSIBLE_NAME)
-                    self.assertGreaterEqual(btn.min_height, TOUCH_MIN_HEIGHT_PT)
+                    self.assertIsNone(btn.min_height)
                     self.assertEqual(btn.fixed_width, ORDER_MOVE_BTN_WIDTH_PT)
                 for btn in down_btns:
                     self.assertEqual(btn.accessible_name, ORDER_MOVE_DOWN_ACCESSIBLE_NAME)
                     self.assertEqual(btn.tool_tip, ORDER_MOVE_DOWN_ACCESSIBLE_NAME)
-                    self.assertGreaterEqual(btn.min_height, TOUCH_MIN_HEIGHT_PT)
+                    self.assertIsNone(btn.min_height)
                     self.assertEqual(btn.fixed_width, ORDER_MOVE_BTN_WIDTH_PT)
                 self.assertFalse(up_btns[0].enabled)
                 self.assertTrue(up_btns[1].enabled)
@@ -1844,9 +1861,19 @@ class TestTabbedSettingsDialog(unittest.TestCase):
                 self.assertEqual(tuple(tabs.tabText(i) for i in range(tabs.count())), SETTINGS_TAB_TITLES)
                 self.assertEqual(tabs.min_width, 0)
                 self.assertTrue(tabs.uses_scroll_buttons)
+                self.assertEqual(tabs.style, "")
                 self.assertEqual(len(state_holder["state"]["scrolls"]), 4)
                 for idx, title in enumerate(SETTINGS_TAB_TITLES):
                     self.assertIs(tabs.widget(idx), state_holder["state"]["scrolls"][idx], title)
+                # Normal editable state hides empty banner and status labels above the tabs.
+                top_labels = [
+                    it.widget()
+                    for it in _dlg.layout().items[:2]
+                    if it.widget() is not None
+                ]
+                self.assertEqual(len(top_labels), 2)
+                self.assertFalse(top_labels[0].isVisible())
+                self.assertFalse(top_labels[1].isVisible())
 
             state_holder: dict[str, Any] = {}
             qt, state = _build_fake_qt_module()
@@ -1870,10 +1897,11 @@ class TestTabbedSettingsDialog(unittest.TestCase):
                 self.assertEqual(channel.currentData(), "stable")
                 hint = next(lbl for lbl in state["labels"] if not lbl.deleted and lbl.text == UPDATE_CHANNEL_STABLE_HINT)
                 self.assertTrue(hint.word_wrap)
+                self.assertEqual(hint.style, HINT_LABEL_QSS)
                 self.assertNotIn("!important", hint.style)
                 check_btn = next(b for b in state["buttons"] if not b.deleted and b.text == "Check for Updates")
                 self.assertTrue(check_btn.enabled)
-                self.assertGreaterEqual(check_btn.min_height, TOUCH_MIN_HEIGHT_PT)
+                self.assertIsNone(check_btn.min_height)
                 # Switch to Nightly in the dialog and tap Check for Updates directly.
                 channel.setCurrentIndex(channel.findData("nightly"))
                 channel.currentIndexChanged.emit(channel.idx)
@@ -2264,7 +2292,7 @@ class TestQtSettingsSwipe(unittest.TestCase):
         opened = []
 
         def exercise(dialog: Any) -> int:
-            dialog.resize(390, 480)
+            dialog.resize(390, 320)
             dialog.show()
             try:
                 app.processEvents()
@@ -2327,14 +2355,14 @@ class TestQtSettingsSwipe(unittest.TestCase):
 
 
 class TestQtSettingsTabs(unittest.TestCase):
-    def test_tab_touch_targets_at_phone_width(self) -> None:
+    def test_compact_native_tabs_at_phone_width(self) -> None:
         import importlib.util
         import os
 
         if not importlib.util.find_spec("aqt") or not importlib.util.find_spec("PyQt6"):
             self.skipTest("requires Desktop Anki with PyQt6")
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        from aqt.qt import QApplication, QDialog, QTabWidget, QToolButton
+        from aqt.qt import QApplication, QDialog, QTabWidget
 
         app = QApplication.instance() or QApplication([])
 
@@ -2344,18 +2372,13 @@ class TestQtSettingsTabs(unittest.TestCase):
             app.processEvents()
             tabs = dialog.findChild(QTabWidget)
             self.assertIsNotNone(tabs)
+            self.assertEqual(tabs.styleSheet(), "")
             tab_bar = tabs.tabBar()
             self.assertEqual(tab_bar.count(), len(SETTINGS_TAB_TITLES))
             for index in range(tab_bar.count()):
-                self.assertGreaterEqual(
-                    tab_bar.tabRect(index).height(),
-                    TOUCH_MIN_HEIGHT_PT,
-                    tab_bar.tabText(index),
-                )
-            for button in tab_bar.findChildren(QToolButton):
-                if button.isVisible():
-                    self.assertGreaterEqual(button.width(), TOUCH_MIN_HEIGHT_PT)
-                    self.assertGreaterEqual(button.height(), TOUCH_MIN_HEIGHT_PT)
+                rect = tab_bar.tabRect(index)
+                self.assertGreater(rect.height(), 0, tab_bar.tabText(index))
+                self.assertLess(rect.height(), 44, tab_bar.tabText(index))
             dialog.reject()
             return 0
 

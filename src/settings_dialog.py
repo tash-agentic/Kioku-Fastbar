@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Tabbed touch-friendly FastbarSettingsDialog and headless controller.
+"""Tabbed compact native FastbarSettingsDialog and headless controller.
 
 Routes config writes through ``src/config.py:save_config(...)`` with immutable
 revision checking and single-use confirmation for readable protected replacement.
-Zero drag-and-drop; ``>= 44 pt`` rows/controls for touch ergonomics and bounded
-phone-width layouts (``375-430 pt``) with zero horizontal overflow.
+Zero drag-and-drop; compact native Qt controls and bounded phone-width layouts
+(``375-430 pt``) with zero horizontal overflow.
 """
 
 from __future__ import annotations
@@ -51,7 +51,6 @@ ADDON_VERSION = Path(__file__).with_name("version.txt").read_text(encoding="asci
 
 # PR 4: Bottom placement and Keyboard Auto-Hide UI controls enabled.
 SHOW_PR4_CONTROLS: bool = True
-TOUCH_MIN_HEIGHT_PT = 44
 PHONE_MIN_WIDTH_PT = 375
 DIALOG_MAX_WIDTH_PT = 480
 DIALOG_MAX_HEIGHT_PT = 700
@@ -60,18 +59,14 @@ PREVIEW_MAX_HEIGHT_PT = 420
 COMPACT_MARGIN_PT = 8
 ORDER_CARD_MARGIN_PT = 4
 ROW_SPACING_PT = 6
-ORDER_MOVE_BTN_WIDTH_PT = 48
+ORDER_MOVE_BTN_WIDTH_PT = 32
 ORDER_ROW_MIN_COMBO_WIDTH_PT = 120
 ORDER_MOVE_UP_TEXT = "↑"
 ORDER_MOVE_DOWN_TEXT = "↓"
 ORDER_MOVE_UP_ACCESSIBLE_NAME = "Up"
 ORDER_MOVE_DOWN_ACCESSIBLE_NAME = "Down"
 ORDER_MOVE_DESKTOP_QSS = "QPushButton { padding-left: 0px; padding-right: 0px; }"
-SETTINGS_TAB_BAR_QSS = (
-    "QTabBar::tab { min-height: 44px; padding: 0px 8px; }"
-    "QTabBar::scroller { width: 88px; }"
-    "QTabBar QToolButton { min-width: 44px; min-height: 44px; }"
-)
+HINT_LABEL_QSS = "color: #888888;"
 REPLACE_PROTECTED_LABEL = "Replace Protected Config with Clean v2 Defaults..."
 SETTINGS_TAB_TITLES = ("General", "Appearance", "Groups", "Order")
 UPDATE_CHANNEL_STABLE_HINT = "Recommended: Regular users should stay on the Stable update channel."
@@ -564,7 +559,6 @@ def open_settings_dialog(
             event.accept()
 
     def _configure_combo(combo: Any) -> Any:
-        combo.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
         combo.setMinimumWidth(0)
         combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         combo.setMinimumContentsLength(6)
@@ -572,7 +566,6 @@ def open_settings_dialog(
         return combo
 
     def _configure_button(btn: Any) -> Any:
-        btn.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
         btn.setMinimumWidth(0)
         btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         return btn
@@ -595,13 +588,19 @@ def open_settings_dialog(
     outer.setSpacing(ROW_SPACING_PT)
 
     banner = _configure_label(QLabel(dlg))
+    banner.setVisible(False)
     outer.addWidget(banner)
 
     status_label = _configure_label(QLabel("", dlg))
+    status_label.setVisible(False)
     outer.addWidget(status_label)
 
+    def _set_status(text: str, style: str = "") -> None:
+        status_label.setText(text)
+        status_label.setStyleSheet(style)
+        status_label.setVisible(bool(text))
+
     replace_btn = QPushButton("", dlg)
-    replace_btn.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
     replace_btn.setMinimumWidth(0)
     replace_btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
     replace_btn.setAccessibleName(REPLACE_PROTECTED_LABEL)
@@ -620,53 +619,25 @@ def open_settings_dialog(
     if hasattr(tabs, "setUsesScrollButtons"):
         tabs.setUsesScrollButtons(True)
     try:
-        from aqt.qt import QTabBar  # type: ignore[import-not-found]
+        from aqt.qt import QFrame  # type: ignore[import-not-found]
     except ImportError:
-        QTabBar = None  # type: ignore[misc,assignment]
+        QFrame = None  # type: ignore[misc,assignment]
     try:
         from aqt.qt import QTimer  # type: ignore[import-not-found]
     except ImportError:
         QTimer = None  # type: ignore[misc,assignment]
-    if QTabBar is not None and hasattr(tabs, "setTabBar"):
-        class _TouchTabBar(QTabBar):
-            def tabSizeHint(self, index: int) -> Any:
-                size = super().tabSizeHint(index)
-                set_height = getattr(size, "setHeight", None)
-                height_fn = getattr(size, "height", None)
-                if callable(set_height) and callable(height_fn):
-                    try:
-                        set_height(max(int(height_fn()), TOUCH_MIN_HEIGHT_PT))
-                    except (TypeError, ValueError):
-                        pass
-                return size
-
-        try:
-            # setTabBar must run before any tabs exist; QTabWidget takes ownership.
-            tabs.setTabBar(_TouchTabBar())
-        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
-            logger.debug("Kioku Fastbar: custom settings tab bar skipped: %s", exc)
-    if hasattr(tabs, "setStyleSheet"):
-        tabs.setStyleSheet(SETTINGS_TAB_BAR_QSS)
     tab_bar_fn = getattr(tabs, "tabBar", None)
     if callable(tab_bar_fn):
         tab_bar = tab_bar_fn()
-        if tab_bar is not None:
-            if hasattr(tab_bar, "setMinimumHeight"):
-                tab_bar.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
-            if hasattr(tab_bar, "setMinimumWidth"):
-                tab_bar.setMinimumWidth(0)
-            if hasattr(tab_bar, "setStyleSheet"):
-                tab_bar.setStyleSheet(SETTINGS_TAB_BAR_QSS)
-            if hasattr(tab_bar, "setExpanding"):
-                try:
-                    tab_bar.setExpanding(True)
-                except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
-                    logger.debug("Kioku Fastbar: expanding settings tabs skipped: %s", exc)
+        if tab_bar is not None and hasattr(tab_bar, "setMinimumWidth"):
+            tab_bar.setMinimumWidth(0)
     tab_scrolls: list[Any] = []
     tab_containers: list[Any] = []
     tab_layouts: list[Any] = []
     for title in SETTINGS_TAB_TITLES:
         scroll = QScrollArea(tabs)
+        if QFrame is not None and hasattr(scroll, "setFrameShape"):
+            scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setMinimumWidth(0)
@@ -706,9 +677,13 @@ def open_settings_dialog(
     footer.setContentsMargins(0, 0, 0, 0)
     footer.setSpacing(ROW_SPACING_PT)
     apply_btn = _configure_button(QPushButton("Apply", footer_host))
+    apply_btn.setAutoDefault(False)
     save_btn = _configure_button(QPushButton("Save", footer_host))
+    save_btn.setDefault(True)
     reload_btn = _configure_button(QPushButton("Reload", footer_host))
+    reload_btn.setAutoDefault(False)
     cancel_btn = _configure_button(QPushButton("Cancel", footer_host))
+    cancel_btn.setAutoDefault(False)
     footer.addWidget(apply_btn, 0, 0)
     footer.addWidget(save_btn, 0, 1)
     footer.addWidget(reload_btn, 1, 0)
@@ -720,7 +695,6 @@ def open_settings_dialog(
 
     def _make_order_move_button(text: str, accessible_name: str, parent: Any) -> Any:
         btn = QPushButton(text, parent)
-        btn.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
         btn.setFixedWidth(ORDER_MOVE_BTN_WIDTH_PT)
         if not native_picker:
             # Desktop Anki's global QSS pads QPushButton horizontally enough to
@@ -741,7 +715,6 @@ def open_settings_dialog(
         layout.addWidget(_configure_label(QLabel(f"Move {title} to position (1–{count})", prompt)))
         field = QLineEdit(prompt)
         field.setAccessibleName("Position")
-        field.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
         field.setInputMethodHints(Qt.InputMethodHint.ImhDigitsOnly)
         field.setText(str(order.index(token) + 1))
         field.selectAll()
@@ -880,15 +853,18 @@ def open_settings_dialog(
                 f"{conflict_note}"
             )
             banner.setStyleSheet("background-color: #5c2d2d; color: #ffffff; padding: 8px; border-radius: 4px;")
+            banner.setVisible(True)
         elif ctrl.last_conflict:
             banner.setText(
                 "Conflict detected: configuration changed on disk. "
                 "Editing is locked until you click Reload."
             )
             banner.setStyleSheet("background-color: #6d4c00; color: #ffffff; padding: 8px; border-radius: 4px;")
+            banner.setVisible(True)
         else:
-            banner.setText(f"Editing settings ({ctrl.reason}).")
-            banner.setStyleSheet("padding: 4px;")
+            banner.setText("")
+            banner.setStyleSheet("")
+            banner.setVisible(False)
 
         replace_btn.setVisible(ctrl.can_replace_protected)
         replace_btn.setEnabled(ctrl.can_replace_protected and not ctrl.last_conflict)
@@ -965,7 +941,7 @@ def open_settings_dialog(
         general.addWidget(_configure_label(QLabel("Update Channel", general_box)))
         general.addWidget(channel)
         channel_hint = _configure_label(QLabel(UPDATE_CHANNEL_STABLE_HINT, general_box))
-        channel_hint.setStyleSheet("padding: 4px;")
+        channel_hint.setStyleSheet(HINT_LABEL_QSS)
         general.addWidget(channel_hint)
 
         def _on_check_updates_clicked() -> None:
@@ -973,18 +949,18 @@ def open_settings_dialog(
                 return
             raw_ch = ctrl.draft.get("update_channel")
             chosen = "nightly" if raw_ch in ("nightly", "dev") else "stable"
-            status_label.setText(f"Checking for {chosen} updates...")
-            status_label.setStyleSheet("")
+            _set_status(f"Checking for {chosen} updates...")
 
             def _report_result(message: str) -> None:
                 try:
-                    status_label.setText(str(message))
-                    if "installed" in str(message).lower():
-                        status_label.setStyleSheet("color: #2e7d32;")
-                    elif "could not" in str(message).lower():
-                        status_label.setStyleSheet("color: #c62828;")
+                    text = str(message)
+                    if "installed" in text.lower():
+                        style = "color: #2e7d32;"
+                    elif "could not" in text.lower():
+                        style = "color: #c62828;"
                     else:
-                        status_label.setStyleSheet("")
+                        style = ""
+                    _set_status(text, style)
                 except RuntimeError:
                     pass
 
@@ -1005,7 +981,6 @@ def open_settings_dialog(
         general.addWidget(check_updates_btn)
 
         automatic = _TouchCheckBox("Automatically update Fastbar", general_box)
-        automatic.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
         automatic.setMinimumWidth(0)
         automatic.setChecked(ctrl.draft["auto_update"])
         automatic.setEnabled(editable)
@@ -1024,6 +999,7 @@ def open_settings_dialog(
         reset_btn.setEnabled(editable)
         reset_btn.clicked.connect(lambda: (ctrl.reset_active_profile(), _refresh_ui("reset")))
         general.addWidget(reset_btn)
+        general.addStretch(1)
 
         prof = ctrl.draft["profiles"][ctrl.active_profile]
 
@@ -1034,7 +1010,6 @@ def open_settings_dialog(
             ("confirm_delete", "Confirm before deleting"),
         ):
             cb = _TouchCheckBox(title, appearance_box)
-            cb.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
             cb.setMinimumWidth(0)
             cb.setChecked(bool(prof[key]))
             cb.setEnabled(editable)
@@ -1072,12 +1047,12 @@ def open_settings_dialog(
             appearance.addWidget(p_combo)
 
             kb_cb = _TouchCheckBox("Auto-hide when keyboard opens", appearance_box)
-            kb_cb.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
             kb_cb.setMinimumWidth(0)
             kb_cb.setChecked(bool(prof["keyboard_auto_hide"]))
             kb_cb.setEnabled(editable)
             kb_cb.toggled.connect(lambda checked: ctrl.update_option("keyboard_auto_hide", bool(checked)))
             appearance.addWidget(kb_cb)
+        appearance.addStretch(1)
 
         # Group modes (single-column stacked for narrow phone widths)
         groups_lay.addWidget(_configure_label(QLabel("Group Display Modes", groups_box)))
@@ -1092,6 +1067,7 @@ def open_settings_dialog(
                 lambda _i, g=gid, c=gc: (ctrl.update_group_mode(g, str(c.currentData())), _refresh_width_hint())
             )
             groups_lay.addWidget(gc)
+        groups_lay.addStretch(1)
 
         # Ordered list of both group anchors and action items (two-line stacked cards, zero drag-and-drop).
         order_lay.addWidget(_configure_label(QLabel("Toolbar Order & Placement", order_box)))
@@ -1150,6 +1126,7 @@ def open_settings_dialog(
             controls_row.addWidget(reposition)
             card_layout.addLayout(controls_row)
             order_lay.addWidget(row_card)
+        order_lay.addStretch(1)
 
         if focus_key:
             if repositioning:
@@ -1224,15 +1201,19 @@ def open_settings_dialog(
         conf = ctrl.make_replace_confirmation(approved=approved)
         res = ctrl.replace_protected_config(conf)
         ok = bool(res.saved and not ctrl.last_conflict)
-        status_label.setText(res.message if ok else f"Replace blocked ({res.reason}): {res.message}")
-        status_label.setStyleSheet("color: #2e7d32;" if ok else "color: #c62828;")
+        _set_status(
+            res.message if ok else f"Replace blocked ({res.reason}): {res.message}",
+            "color: #2e7d32;" if ok else "color: #c62828;",
+        )
         _refresh_ui()
 
     def _on_apply() -> None:
         res = ctrl.apply()
         ok = bool(res.saved and not ctrl.last_conflict)
-        status_label.setText(res.message if ok else f"Apply blocked ({res.reason}): {res.message}")
-        status_label.setStyleSheet("color: #2e7d32;" if ok else "color: #c62828;")
+        _set_status(
+            res.message if ok else f"Apply blocked ({res.reason}): {res.message}",
+            "color: #2e7d32;" if ok else "color: #c62828;",
+        )
         _refresh_ui()
 
     def _on_save() -> None:
@@ -1240,14 +1221,12 @@ def open_settings_dialog(
         if res.saved and not ctrl.last_conflict:
             dlg.accept()
             return
-        status_label.setText(f"Save blocked ({res.reason}): {res.message}")
-        status_label.setStyleSheet("color: #c62828;")
+        _set_status(f"Save blocked ({res.reason}): {res.message}", "color: #c62828;")
         _refresh_ui()
 
     def _on_reload() -> None:
         ctrl.reload_from_disk()
-        status_label.setText(ctrl.last_message)
-        status_label.setStyleSheet("")
+        _set_status(ctrl.last_message)
         _refresh_ui()
 
     replace_btn.clicked.connect(_on_replace_clicked)
