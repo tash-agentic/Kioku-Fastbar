@@ -67,6 +67,11 @@ ORDER_MOVE_DOWN_TEXT = "↓"
 ORDER_MOVE_UP_ACCESSIBLE_NAME = "Up"
 ORDER_MOVE_DOWN_ACCESSIBLE_NAME = "Down"
 ORDER_MOVE_DESKTOP_QSS = "QPushButton { padding-left: 0px; padding-right: 0px; }"
+SETTINGS_TAB_BAR_QSS = (
+    "QTabBar::tab { min-height: 44px; padding: 0px 8px; }"
+    "QTabBar::scroller { width: 88px; }"
+    "QTabBar QToolButton { min-width: 44px; min-height: 44px; }"
+)
 REPLACE_PROTECTED_LABEL = "Replace Protected Config with Clean v2 Defaults..."
 SETTINGS_TAB_TITLES = ("General", "Appearance", "Groups", "Order")
 UPDATE_CHANNEL_STABLE_HINT = "Recommended: Regular users should stay on the Stable update channel."
@@ -613,6 +618,34 @@ def open_settings_dialog(
     tabs.setMinimumWidth(0)
     if hasattr(tabs, "setUsesScrollButtons"):
         tabs.setUsesScrollButtons(True)
+    try:
+        from aqt.qt import QTabBar  # type: ignore[import-not-found]
+    except ImportError:
+        QTabBar = None  # type: ignore[misc,assignment]
+    try:
+        from aqt.qt import QTimer  # type: ignore[import-not-found]
+    except ImportError:
+        QTimer = None  # type: ignore[misc,assignment]
+    if QTabBar is not None and hasattr(tabs, "setTabBar"):
+        class _TouchTabBar(QTabBar):
+            def tabSizeHint(self, index: int) -> Any:
+                size = super().tabSizeHint(index)
+                set_height = getattr(size, "setHeight", None)
+                height_fn = getattr(size, "height", None)
+                if callable(set_height) and callable(height_fn):
+                    try:
+                        set_height(max(int(height_fn()), TOUCH_MIN_HEIGHT_PT))
+                    except (TypeError, ValueError):
+                        pass
+                return size
+
+        try:
+            # setTabBar must run before any tabs exist; QTabWidget takes ownership.
+            tabs.setTabBar(_TouchTabBar())
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            logger.debug("Kioku Fastbar: custom settings tab bar skipped: %s", exc)
+    if hasattr(tabs, "setStyleSheet"):
+        tabs.setStyleSheet(SETTINGS_TAB_BAR_QSS)
     tab_bar_fn = getattr(tabs, "tabBar", None)
     if callable(tab_bar_fn):
         tab_bar = tab_bar_fn()
@@ -621,6 +654,13 @@ def open_settings_dialog(
                 tab_bar.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
             if hasattr(tab_bar, "setMinimumWidth"):
                 tab_bar.setMinimumWidth(0)
+            if hasattr(tab_bar, "setStyleSheet"):
+                tab_bar.setStyleSheet(SETTINGS_TAB_BAR_QSS)
+            if hasattr(tab_bar, "setExpanding"):
+                try:
+                    tab_bar.setExpanding(True)
+                except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                    logger.debug("Kioku Fastbar: expanding settings tabs skipped: %s", exc)
     tab_scrolls: list[Any] = []
     tab_containers: list[Any] = []
     tab_layouts: list[Any] = []
@@ -748,6 +788,82 @@ def open_settings_dialog(
         width_hint_label.setText(hint or "")
         width_hint_label.setStyleSheet("color: #b26a00; padding: 4px;" if hint else "")
 
+    def _scroll_bar(area: Any) -> Any:
+        getter = getattr(area, "verticalScrollBar", None)
+        if not callable(getter):
+            return None
+        try:
+            return getter()
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            return None
+
+    def _scroll_value(area: Any) -> int:
+        bar = _scroll_bar(area)
+        value_fn = getattr(bar, "value", None)
+        if not callable(value_fn):
+            return 0
+        try:
+            return int(value_fn())
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            return 0
+
+    def _set_scroll_value(area: Any, value: int) -> None:
+        bar = _scroll_bar(area)
+        setter = getattr(bar, "setValue", None)
+        if not callable(setter):
+            return
+        target = max(0, int(value))
+        maximum_fn = getattr(bar, "maximum", None)
+        if callable(maximum_fn):
+            try:
+                target = min(target, max(0, int(maximum_fn())))
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                pass
+        try:
+            setter(target)
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            pass
+
+    def _activate_tab_layouts() -> None:
+        for lay in tab_layouts:
+            activate = getattr(lay, "activate", None)
+            if callable(activate):
+                try:
+                    activate()
+                except (AttributeError, RuntimeError, TypeError, ValueError):
+                    pass
+        for container in tab_containers:
+            adjust = getattr(container, "adjustSize", None)
+            if callable(adjust):
+                try:
+                    adjust()
+                except (AttributeError, RuntimeError, TypeError, ValueError):
+                    pass
+
+    def _restore_tab_scrolls(saved: list[int], skip_index: Optional[int] = None) -> None:
+        _activate_tab_layouts()
+        for idx, area in enumerate(tab_scrolls):
+            if skip_index is not None and idx == skip_index:
+                continue
+            if idx < len(saved):
+                _set_scroll_value(area, saved[idx])
+
+    def _schedule_scroll_restore(saved: list[int], skip_index: Optional[int] = None) -> None:
+        if QTimer is None or not hasattr(QTimer, "singleShot"):
+            return
+        snapshot = list(saved)
+
+        def _restore_later() -> None:
+            try:
+                _restore_tab_scrolls(snapshot, skip_index)
+            except RuntimeError:
+                pass
+
+        try:
+            QTimer.singleShot(0, _restore_later)
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            logger.debug("Kioku Fastbar: delayed settings scroll restore skipped: %s", exc)
+
     def _refresh_ui(focus_key: str = "") -> None:
         ro = ctrl.is_read_only
         editable = ctrl.is_editable
@@ -786,9 +902,9 @@ def open_settings_dialog(
             active_index = 0
         active_scroll = tab_scrolls[active_index]
         active_container = tab_containers[active_index]
+        saved_positions = [_scroll_value(area) for area in tab_scrolls]
         if focus_key:
             # Detaching a focused row otherwise walks Qt focus down every remaining row.
-            position = active_scroll.verticalScrollBar().value()
             active_scroll.setFocus()
         repositioning = focus_key.startswith("reposition:")
         if repositioning:
@@ -1002,9 +1118,12 @@ def open_settings_dialog(
                 active_container.show()
             focus_targets[focus_key].setFocus()
             if repositioning:
-                active_scroll.ensureWidgetVisible(focus_targets[focus_key])
-            else:
-                active_scroll.verticalScrollBar().setValue(position)
+                ensure_visible = getattr(active_scroll, "ensureWidgetVisible", None)
+                if callable(ensure_visible):
+                    ensure_visible(focus_targets[focus_key])
+        skip_index = active_index if repositioning else None
+        _restore_tab_scrolls(saved_positions, skip_index)
+        _schedule_scroll_restore(saved_positions, skip_index)
 
     def _on_replace_clicked() -> None:
         if not ctrl.can_replace_protected or ctrl.last_conflict:

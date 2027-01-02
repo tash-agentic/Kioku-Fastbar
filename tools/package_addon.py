@@ -96,7 +96,7 @@ def deliver_for_testing(folder: Path) -> Path:
 def compute_nightly_tag(
     manifest_version: str, run_number: int, existing_tags: Sequence[str] = ()
 ) -> str:
-    """Return the next nightly tag, bumping patch past any already-released stable."""
+    """Return the next nightly tag, ranking above every already-released stable."""
     if type(run_number) is not int or run_number < 1:
         raise ValueError("Nightly run number must be an integer >= 1")
     matched = re.fullmatch(
@@ -105,11 +105,18 @@ def compute_nightly_tag(
     )
     if matched is None:
         raise ValueError("Expected matching X.Y.Z or numbered beta/dev/nightly versions")
-    major, minor, patch = (int(matched.group(index)) for index in (1, 2, 3))
-    existing_set = set(existing_tags)
-    while f"v{major}.{minor}.{patch}" in existing_set:
-        patch += 1
-    return f"v{major}.{minor}.{patch}-nightly.{run_number}"
+    base = tuple(int(matched.group(index)) for index in (1, 2, 3))
+    stable_tuples: list[tuple[int, int, int]] = []
+    for tag in existing_tags:
+        stable = re.fullmatch(rf"v({NUMBER})\.({NUMBER})\.({NUMBER})", tag)
+        if stable is not None:
+            stable_tuples.append(tuple(int(stable.group(index)) for index in (1, 2, 3)))
+    target = base
+    if stable_tuples:
+        max_stable = max(stable_tuples)
+        next_after_stable = (max_stable[0], max_stable[1], max_stable[2] + 1)
+        target = max(base, next_after_stable)
+    return f"v{target[0]}.{target[1]}.{target[2]}-nightly.{run_number}"
 
 
 def _git_tags() -> list[str]:

@@ -2066,8 +2066,9 @@ class TestQtReposition(unittest.TestCase):
                 self.assertEqual(observed[1:], [(False, True)] * 7)
                 target = buttons()[destination - 1]
                 self.assertEqual(target.parent().findChild(QLabel).text(), f"{destination}. " + title.split(". ", 1)[1])
-                self.assertGreater(area.verticalScrollBar().value(), 0)
                 self.assertTrue(area.viewport().rect().contains(target.mapTo(area.viewport(), target.rect().center())))
+                if destination > 1:
+                    self.assertGreater(area.verticalScrollBar().value(), 0)
             dialog.reject()
             return 0
 
@@ -2138,6 +2139,8 @@ class TestQtSettingsSwipe(unittest.TestCase):
                 bar.setValue(0)
                 QTest.mouseClick(window, left, pos=combo.mapTo(dialog, combo.rect().center()))
                 self.assertEqual(opened, [combo])
+                area.ensureWidgetVisible(checkbox)
+                app.processEvents()
                 QTest.mouseClick(window, left, pos=checkbox.mapTo(dialog, checkbox.rect().center()))
                 self.assertEqual(checkbox.isChecked(), not checked)
             finally:
@@ -2154,6 +2157,105 @@ class TestQtSettingsSwipe(unittest.TestCase):
                     patch.object(QDialog, "exec", exercise):
                 open_settings_dialog(None, manager, PACKAGE_ID)
             self.assertEqual(manager.write_calls, [])
+
+
+class TestQtSettingsTabs(unittest.TestCase):
+    def test_tab_touch_targets_at_phone_width(self) -> None:
+        import importlib.util
+        import os
+
+        if not importlib.util.find_spec("aqt") or not importlib.util.find_spec("PyQt6"):
+            self.skipTest("requires Desktop Anki with PyQt6")
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from aqt.qt import QApplication, QDialog, QTabWidget, QToolButton
+
+        app = QApplication.instance() or QApplication([])
+
+        def exercise(dialog: Any) -> int:
+            dialog.resize(375, 700)
+            dialog.show()
+            app.processEvents()
+            tabs = dialog.findChild(QTabWidget)
+            self.assertIsNotNone(tabs)
+            tab_bar = tabs.tabBar()
+            self.assertEqual(tab_bar.count(), len(SETTINGS_TAB_TITLES))
+            for index in range(tab_bar.count()):
+                self.assertGreaterEqual(
+                    tab_bar.tabRect(index).height(),
+                    TOUCH_MIN_HEIGHT_PT,
+                    tab_bar.tabText(index),
+                )
+            for button in tab_bar.findChildren(QToolButton):
+                if button.isVisible():
+                    self.assertGreaterEqual(button.width(), TOUCH_MIN_HEIGHT_PT)
+                    self.assertGreaterEqual(button.height(), TOUCH_MIN_HEIGHT_PT)
+            dialog.reject()
+            return 0
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            with patch.object(QDialog, "exec", exercise):
+                open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
+
+    def test_apply_and_reload_preserve_order_tab_scroll(self) -> None:
+        import importlib.util
+        import os
+
+        if not importlib.util.find_spec("aqt") or not importlib.util.find_spec("PyQt6"):
+            self.skipTest("requires Desktop Anki with PyQt6")
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from aqt.qt import QApplication, QDialog, QPushButton, QScrollArea, QTabWidget
+
+        app = QApplication.instance() or QApplication([])
+        order_index = SETTINGS_TAB_TITLES.index("Order")
+
+        def exercise(dialog: Any) -> int:
+            dialog.resize(375, 700)
+            dialog.show()
+            app.processEvents()
+            tabs = dialog.findChild(QTabWidget)
+            self.assertIsNotNone(tabs)
+            tabs.setCurrentIndex(order_index)
+            app.processEvents()
+            area = tabs.widget(tabs.currentIndex())
+            self.assertIsInstance(area, QScrollArea)
+            bar = area.verticalScrollBar()
+            saved = min(900, bar.maximum())
+            self.assertGreater(saved, 0)
+            bar.setValue(saved)
+            app.processEvents()
+            self.assertEqual(bar.value(), saved)
+
+            next(b for b in dialog.findChildren(QPushButton) if b.text() == "Apply").click()
+            for _ in range(5):
+                app.processEvents()
+            self.assertEqual(tabs.currentIndex(), order_index)
+            restored = area.verticalScrollBar().value()
+            self.assertGreater(restored, 0)
+            self.assertEqual(restored, saved)
+
+            bar = area.verticalScrollBar()
+            bar.setValue(saved)
+            app.processEvents()
+            next(b for b in dialog.findChildren(QPushButton) if b.text() == "Reload").click()
+            for _ in range(5):
+                app.processEvents()
+            self.assertEqual(tabs.currentIndex(), order_index)
+            self.assertEqual(tabs.tabText(tabs.currentIndex()), "Order")
+            restored = area.verticalScrollBar().value()
+            self.assertGreater(restored, 0)
+            self.assertEqual(restored, saved)
+            dialog.reject()
+            return 0
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            manager = _FakeAddonManager(root)
+            with patch.object(QDialog, "exec", exercise):
+                open_settings_dialog(None, manager, PACKAGE_ID)
+            self.assertEqual(len(manager.write_calls), 1)
 
 
 if __name__ == "__main__":

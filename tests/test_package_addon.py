@@ -190,6 +190,28 @@ class TestNightlyPackaging(unittest.TestCase):
             "v3.1.2-nightly.9",
         )
 
+    def test_compute_nightly_tag_ranks_above_gapped_or_newer_stable_releases(self) -> None:
+        self.assertEqual(
+            compute_nightly_tag("3.1.0-beta.4", 12, existing_tags=("v3.1.0", "v3.1.2")),
+            "v3.1.3-nightly.12",
+        )
+        self.assertEqual(
+            compute_nightly_tag("3.1.0-beta.4", 13, existing_tags=("v3.2.0",)),
+            "v3.2.1-nightly.13",
+        )
+        self.assertEqual(
+            compute_nightly_tag("3.1.0-beta.4", 14, existing_tags=("v4.0.0",)),
+            "v4.0.1-nightly.14",
+        )
+        self.assertEqual(
+            compute_nightly_tag(
+                "3.1.0-beta.4",
+                15,
+                existing_tags=("v5.0.0-nightly.1", "v5.0.0-beta.1"),
+            ),
+            "v3.1.0-nightly.15",
+        )
+
     def test_compute_nightly_tag_rejects_invalid_run_numbers(self) -> None:
         for run_number in (0, -1, True):
             with self.assertRaises(ValueError):
@@ -219,4 +241,3 @@ class TestNightlyPackaging(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
