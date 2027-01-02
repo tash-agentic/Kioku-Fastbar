@@ -43,8 +43,10 @@ from src.settings_dialog import (
     PHONE_MIN_WIDTH_PT,
     PREVIEW_MAX_HEIGHT_PT,
     PREVIEW_MAX_WIDTH_PT,
+    SETTINGS_TAB_TITLES,
     SHOW_PR4_CONTROLS,
     TOUCH_MIN_HEIGHT_PT,
+    UPDATE_CHANNEL_STABLE_HINT,
     SettingsDialogController,
     clear_layout_recursive,
     compute_bounded_dialog_size,
@@ -502,6 +504,7 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
         "combos": [],
         "checkboxes": [],
         "scrolls": [],
+        "tabs": [],
         "plain_texts": [],
         "dialog_exec_hook": None,
         "preview_exec_hook": None,
@@ -688,6 +691,12 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
         def isVisible(self) -> bool:
             return self.visible
 
+        def hide(self) -> None:
+            self.visible = False
+
+        def show(self) -> None:
+            self.visible = True
+
         def setStyleSheet(self, s: str) -> None:
             self.style = s
 
@@ -832,6 +841,7 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
             self.widget_resizable = False
             self.horizontal_policy: Any = None
             self.content_widget: Any = None
+            self._vbar_value = 0
             state["scrolls"].append(self)
 
         def setWidgetResizable(self, v: bool) -> None:
@@ -845,6 +855,58 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
 
         def viewport(self) -> Any:
             return self
+
+        def verticalScrollBar(self) -> Any:
+            owner = self
+
+            class _Bar:
+                def value(self) -> int:
+                    return owner._vbar_value
+
+                def setValue(self, value: int) -> None:
+                    owner._vbar_value = int(value)
+
+            return _Bar()
+
+        def ensureWidgetVisible(self, _widget: Any) -> None:
+            pass
+
+    class QTabWidget(QWidget):
+        def __init__(self, parent: Any = None) -> None:
+            super().__init__(parent)
+            self._pages: list[tuple[Any, str]] = []
+            self._index = 0
+            self.uses_scroll_buttons = False
+            state["tabs"].append(self)
+
+        def addTab(self, widget: Any, label: str) -> int:
+            widget.setParent(self)
+            self._pages.append((widget, label))
+            return len(self._pages) - 1
+
+        def currentIndex(self) -> int:
+            return self._index
+
+        def setCurrentIndex(self, idx: int) -> None:
+            self._index = int(idx)
+
+        def count(self) -> int:
+            return len(self._pages)
+
+        def tabText(self, idx: int) -> str:
+            return self._pages[idx][1]
+
+        def widget(self, idx: int) -> Any:
+            return self._pages[idx][0]
+
+        def setUsesScrollButtons(self, enabled: bool) -> None:
+            self.uses_scroll_buttons = bool(enabled)
+
+        def setCurrentWidget(self, widget: Any) -> None:
+            for i, (page, _label) in enumerate(self._pages):
+                if page is widget:
+                    self._index = i
+                    return
 
     class QScroller:
         ScrollerGestureType = types.SimpleNamespace(LeftMouseButtonGesture=1)
@@ -932,6 +994,7 @@ def _build_fake_qt_module(avail_w: int = 375, avail_h: int = 667) -> tuple[types
         "QScroller": QScroller,
         "QScrollerProperties": QScrollerProperties,
         "QSizePolicy": QSizePolicy,
+        "QTabWidget": QTabWidget,
         "QVBoxLayout": QVBoxLayout,
         "QWidget": QWidget,
         "Qt": Qt,
@@ -1363,17 +1426,23 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
                 # 1. Phone-width bounds & horizontal overflow disabled.
                 self.assertLessEqual(dlg.width, 375)
                 self.assertEqual(dlg.min_width, 0)
-                self.assertEqual(len(state["scrolls"]), 1)
-                scroll = state["scrolls"][0]
-                self.assertTrue(scroll.widget_resizable)
-                self.assertEqual(scroll.horizontal_policy, "ScrollBarAlwaysOff")
+                self.assertEqual(len(state["tabs"]), 1)
+                tabs = state["tabs"][0]
+                self.assertEqual(tabs.count(), 4)
+                self.assertEqual(tabs.currentIndex(), 0)
+                self.assertEqual(len(state["scrolls"]), 4)
+                for scroll in state["scrolls"]:
+                    self.assertTrue(scroll.widget_resizable)
+                    self.assertEqual(scroll.horizontal_policy, "ScrollBarAlwaysOff")
+                    self.assertEqual(scroll.min_width, 0)
                 self.assertTrue(all(lbl.word_wrap for lbl in state["labels"] if not lbl.deleted))
                 self.assertTrue(all(b.min_height >= 44 for b in _active_buttons(dlg)))
                 self.assertTrue(all(c.min_height >= 44 for c in _active_combos(dlg)))
                 self.assertTrue(all(cb.min_height >= 44 for cb in _active_checks(dlg)))
 
                 # Every Toolbar Order row card uses QVBoxLayout(word-wrapped QLabel, QHBoxLayout controls).
-                container_items = scroll.content_widget.layout().items
+                order_scroll = tabs.widget(SETTINGS_TAB_TITLES.index("Order"))
+                container_items = order_scroll.content_widget.layout().items
                 row_cards = [
                     it.widget()
                     for it in container_items
@@ -1700,8 +1769,8 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
                 start_density = density.currentData()
                 _assert_actions()
 
-                channel = _combo(["stable", "dev"])
-                channel.setCurrentIndex(channel.findData("dev"))
+                channel = _combo(["stable", "nightly"])
+                channel.setCurrentIndex(channel.findData("nightly"))
                 channel.currentIndexChanged.emit(channel.idx)
                 next(cb for cb in state["checkboxes"] if not cb.deleted and
                      cb.text == "Automatically update Fastbar").toggled.emit(False)
@@ -1747,7 +1816,7 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
                 self.assertEqual(len(mgr.write_calls), 1)
                 saved = mgr.write_calls[0][1]
                 self.assertEqual(saved["profile_mode"], "desktop")
-                self.assertEqual(saved["update_channel"], "dev")
+                self.assertEqual(saved["update_channel"], "nightly")
                 self.assertFalse(saved["auto_update"])
                 self.assertEqual(saved["profiles"]["mobile"]["density"], next_density)
                 self.assertEqual(saved["profiles"]["desktop"]["density"], "full_labels")
@@ -1760,6 +1829,184 @@ class TestPhoneWidthLayoutAndDialogUI(unittest.TestCase):
             self.assertEqual(_saved_config(root)["profile_mode"], "desktop")
 
 
+class TestTabbedSettingsDialog(unittest.TestCase):
+    def test_dialog_creates_four_tabs_starting_on_general(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+
+            def exercise(_dlg: Any) -> None:
+                self.assertEqual(len(state_holder["state"]["tabs"]), 1)
+                tabs = state_holder["state"]["tabs"][0]
+                self.assertEqual(tabs.count(), 4)
+                self.assertEqual(tabs.currentIndex(), 0)
+                self.assertEqual(tabs.tabText(0), "General")
+                self.assertEqual(tuple(tabs.tabText(i) for i in range(tabs.count())), SETTINGS_TAB_TITLES)
+                self.assertEqual(tabs.min_width, 0)
+                self.assertTrue(tabs.uses_scroll_buttons)
+                self.assertEqual(len(state_holder["state"]["scrolls"]), 4)
+                for idx, title in enumerate(SETTINGS_TAB_TITLES):
+                    self.assertIs(tabs.widget(idx), state_holder["state"]["scrolls"][idx], title)
+
+            state_holder: dict[str, Any] = {}
+            qt, state = _build_fake_qt_module()
+            state_holder["state"] = state
+            state["dialog_exec_hook"] = exercise
+            with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
+                open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
+
+    def test_update_channel_offers_stable_and_nightly_with_recommendation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+
+            def exercise(_dlg: Any) -> None:
+                channel = next(
+                    c
+                    for c in state["combos"]
+                    if not c.deleted and [v for _, v in c.items] == ["stable", "nightly"]
+                )
+                self.assertEqual([text for text, _data in channel.items], ["Stable", "Nightly"])
+                self.assertEqual(channel.currentData(), "stable")
+                hint = next(lbl for lbl in state["labels"] if not lbl.deleted and lbl.text == UPDATE_CHANNEL_STABLE_HINT)
+                self.assertTrue(hint.word_wrap)
+                self.assertNotIn("!important", hint.style)
+
+            qt, state = _build_fake_qt_module()
+            state["dialog_exec_hook"] = exercise
+            with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
+                open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            legacy = default_config()
+            legacy["update_channel"] = "dev"
+            _write_meta(root, PACKAGE_ID, {"config": legacy})
+
+            def exercise_legacy(_dlg: Any) -> None:
+                channel = next(
+                    c
+                    for c in state["combos"]
+                    if not c.deleted and [v for _, v in c.items] == ["stable", "nightly"]
+                )
+                self.assertEqual(channel.currentData(), "nightly")
+
+            qt, state = _build_fake_qt_module()
+            state["dialog_exec_hook"] = exercise_legacy
+            with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
+                open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
+
+    def test_active_tab_is_preserved_across_refresh_ui(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            qt, state = _build_fake_qt_module()
+
+            def exercise(_dlg: Any) -> None:
+                tabs = state["tabs"][0]
+
+                def profile_combo() -> Any:
+                    return next(
+                        c
+                        for c in state["combos"]
+                        if not c.deleted and [v for _, v in c.items] == ["desktop", "mobile"]
+                    )
+
+                tabs.setCurrentIndex(1)
+                profile = profile_combo()
+                profile.setCurrentIndex(1)
+                profile.currentIndexChanged.emit(1)
+                self.assertEqual(tabs.currentIndex(), 1)
+                self.assertEqual(profile_combo().currentData(), "mobile")
+
+                tabs.setCurrentIndex(2)
+                next(b for b in state["buttons"] if not b.deleted and b.text == "Apply").clicked.emit()
+                self.assertEqual(tabs.currentIndex(), 2)
+
+                tabs.setCurrentIndex(1)
+                next(b for b in state["buttons"] if not b.deleted and b.text == "Reload").clicked.emit()
+                self.assertEqual(tabs.currentIndex(), 1)
+
+                tabs.setCurrentIndex(SETTINGS_TAB_TITLES.index("Order"))
+                down = next(b for b in state["buttons"] if not b.deleted and b.text == ORDER_MOVE_DOWN_TEXT and b.enabled)
+                down.clicked.emit()
+                self.assertEqual(tabs.currentIndex(), SETTINGS_TAB_TITLES.index("Order"))
+
+            state["dialog_exec_hook"] = exercise
+            with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
+                open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
+
+    def test_readonly_and_conflict_lock_disable_edits_across_tabs(self) -> None:
+        def assert_locked(state: dict[str, Any]) -> None:
+            tabs = state["tabs"][0]
+            self.assertEqual(tabs.count(), 4)
+            for combo in (c for c in state["combos"] if not c.deleted):
+                is_profile_switcher = [d for _t, d in combo.items] == ["desktop", "mobile"]
+                if is_profile_switcher:
+                    self.assertTrue(combo.enabled)
+                else:
+                    self.assertFalse(combo.enabled)
+            for checkbox in (cb for cb in state["checkboxes"] if not cb.deleted):
+                self.assertFalse(checkbox.enabled)
+            for button in (b for b in state["buttons"] if not b.deleted):
+                if button.text in ("Reload", "Cancel"):
+                    self.assertTrue(button.enabled, button.text)
+                elif "Replace Protected Config" in (getattr(button, "accessible_name", "") or button.text):
+                    continue
+                else:
+                    self.assertFalse(button.enabled, button.text)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": {"schema_version": 50}})
+            qt, state = _build_fake_qt_module()
+
+            def exercise_readonly(_dlg: Any) -> None:
+                assert_locked(state)
+                profile = next(
+                    c
+                    for c in state["combos"]
+                    if not c.deleted and [v for _, v in c.items] == ["desktop", "mobile"]
+                )
+                self.assertTrue(profile.enabled)
+                profile.setCurrentIndex(1)
+                profile.currentIndexChanged.emit(1)
+                self.assertEqual(
+                    next(
+                        c
+                        for c in state["combos"]
+                        if not c.deleted and [v for _, v in c.items] == ["desktop", "mobile"]
+                    ).currentData(),
+                    "mobile",
+                )
+                assert_locked(state)
+
+            state["dialog_exec_hook"] = exercise_readonly
+            with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
+                open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config(), "rev": 1})
+            qt, state = _build_fake_qt_module()
+
+            def exercise_conflict(_dlg: Any) -> None:
+                _write_meta(root, PACKAGE_ID, {"config": default_config(), "rev": 2})
+                next(b for b in state["buttons"] if not b.deleted and b.text == "Save").clicked.emit()
+                self.assertFalse(_dlg.accepted)
+                assert_locked(state)
+                profile = next(
+                    c
+                    for c in state["combos"]
+                    if not c.deleted and [v for _, v in c.items] == ["desktop", "mobile"]
+                )
+                self.assertTrue(profile.enabled)
+
+            state["dialog_exec_hook"] = exercise_conflict
+            with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
+                open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
+
+
 class TestQtReposition(unittest.TestCase):
     def test_numbered_rows_and_keyboard_submission(self) -> None:
         import importlib.util
@@ -1768,7 +2015,7 @@ class TestQtReposition(unittest.TestCase):
         if not importlib.util.find_spec("aqt") or not importlib.util.find_spec("PyQt6"):
             self.skipTest("requires Desktop Anki with PyQt6")
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        from aqt.qt import QApplication, QDialog, QLabel, QLineEdit, QPushButton, QScrollArea, Qt
+        from aqt.qt import QApplication, QDialog, QLabel, QLineEdit, QPushButton, QScrollArea, QTabWidget, Qt
         from PyQt6.QtTest import QTest
 
         app = QApplication.instance() or QApplication([])
@@ -1794,7 +2041,12 @@ class TestQtReposition(unittest.TestCase):
                 QTest.keyClick(field, Qt.Key.Key_Return)
                 return dialog.result()
 
-            area = dialog.findChild(QScrollArea)
+            tabs = dialog.findChild(QTabWidget)
+            self.assertIsNotNone(tabs)
+            tabs.setCurrentIndex(SETTINGS_TAB_TITLES.index("Order"))
+            app.processEvents()
+            area = tabs.widget(tabs.currentIndex())
+            self.assertIsInstance(area, QScrollArea)
 
             def buttons() -> list[Any]:
                 return [b for b in area.findChildren(QPushButton) if b.text() == "…"]
@@ -1836,7 +2088,7 @@ class TestQtSettingsSwipe(unittest.TestCase):
         if not importlib.util.find_spec("aqt") or not importlib.util.find_spec("PyQt6"):
             self.skipTest("requires Desktop Anki with PyQt6")
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        from aqt.qt import QApplication, QCheckBox, QComboBox, QDialog, QPoint, QScrollArea, QScroller, Qt
+        from aqt.qt import QApplication, QCheckBox, QComboBox, QDialog, QPoint, QScrollArea, QScroller, QTabWidget, Qt
         from PyQt6.QtTest import QTest
 
         app = QApplication.instance() or QApplication([])
@@ -1844,12 +2096,16 @@ class TestQtSettingsSwipe(unittest.TestCase):
         opened = []
 
         def exercise(dialog: Any) -> int:
-            dialog.resize(390, 700)
+            dialog.resize(390, 480)
             dialog.show()
             try:
                 app.processEvents()
                 window = dialog.windowHandle()
-                area = dialog.findChild(QScrollArea)
+                tabs = dialog.findChild(QTabWidget)
+                self.assertIsNotNone(tabs)
+                self.assertEqual(tabs.currentIndex(), 0)
+                area = tabs.widget(tabs.currentIndex())
+                self.assertIsInstance(area, QScrollArea)
                 scroller = QScroller.scroller(area.viewport())
                 bar = area.verticalScrollBar()
                 combo = area.findChild(QComboBox)

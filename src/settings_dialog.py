@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Single-column touch-friendly FastbarSettingsDialog and headless controller.
+"""Tabbed touch-friendly FastbarSettingsDialog and headless controller.
 
 Routes config writes through ``src/config.py:save_config(...)`` with immutable
 revision checking and single-use confirmation for readable protected replacement.
@@ -68,6 +68,8 @@ ORDER_MOVE_UP_ACCESSIBLE_NAME = "Up"
 ORDER_MOVE_DOWN_ACCESSIBLE_NAME = "Down"
 ORDER_MOVE_DESKTOP_QSS = "QPushButton { padding-left: 0px; padding-right: 0px; }"
 REPLACE_PROTECTED_LABEL = "Replace Protected Config with Clean v2 Defaults..."
+SETTINGS_TAB_TITLES = ("General", "Appearance", "Groups", "Order")
+UPDATE_CHANNEL_STABLE_HINT = "Recommended: Regular users should stay on the Stable update channel."
 
 
 def compute_bounded_dialog_size(
@@ -474,7 +476,7 @@ def open_settings_dialog(
     resolve_addon_id: Optional[Callable[[], str]] = None,
     on_saved_config: Optional[Callable[[dict[str, Any]], None]] = None,
 ) -> bool:
-    """Launch the single-column scrollable Qt 6 ``FastbarSettingsDialog``."""
+    """Launch the tabbed Qt 6 ``FastbarSettingsDialog``."""
     from aqt.qt import (  # type: ignore[import-not-found]
         QApplication,
         QCheckBox,
@@ -487,6 +489,7 @@ def open_settings_dialog(
         QPushButton,
         QScrollArea,
         QSizePolicy,
+        QTabWidget,
         QVBoxLayout,
         QWidget,
         Qt,
@@ -606,30 +609,52 @@ def open_settings_dialog(
     replace_btn_layout.addWidget(replace_btn_label)
     outer.addWidget(replace_btn)
 
-    scroll = QScrollArea(dlg)
-    scroll.setWidgetResizable(True)
-    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-    scroll.setMinimumWidth(0)
-    container = QWidget(scroll)
-    container.setMinimumWidth(0)
-    content = QVBoxLayout(container)
-    content.setContentsMargins(COMPACT_MARGIN_PT, COMPACT_MARGIN_PT, COMPACT_MARGIN_PT, COMPACT_MARGIN_PT)
-    content.setSpacing(ROW_SPACING_PT)
-    scroll.setWidget(container)
+    tabs = QTabWidget(dlg)
+    tabs.setMinimumWidth(0)
+    if hasattr(tabs, "setUsesScrollButtons"):
+        tabs.setUsesScrollButtons(True)
+    tab_bar_fn = getattr(tabs, "tabBar", None)
+    if callable(tab_bar_fn):
+        tab_bar = tab_bar_fn()
+        if tab_bar is not None:
+            if hasattr(tab_bar, "setMinimumHeight"):
+                tab_bar.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
+            if hasattr(tab_bar, "setMinimumWidth"):
+                tab_bar.setMinimumWidth(0)
+    tab_scrolls: list[Any] = []
+    tab_containers: list[Any] = []
+    tab_layouts: list[Any] = []
+    for title in SETTINGS_TAB_TITLES:
+        scroll = QScrollArea(tabs)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setMinimumWidth(0)
+        container = QWidget(scroll)
+        container.setMinimumWidth(0)
+        content = QVBoxLayout(container)
+        content.setContentsMargins(COMPACT_MARGIN_PT, COMPACT_MARGIN_PT, COMPACT_MARGIN_PT, COMPACT_MARGIN_PT)
+        content.setSpacing(ROW_SPACING_PT)
+        scroll.setWidget(container)
+        tabs.addTab(scroll, title)
+        tab_scrolls.append(scroll)
+        tab_containers.append(container)
+        tab_layouts.append(content)
     if native_picker:
         from aqt.qt import QScroller, QScrollerProperties  # type: ignore[import-not-found]
 
-        viewport = scroll.viewport()
-        # Kioku finger drags reach Qt widgets as left-button input.
-        QScroller.grabGesture(viewport, QScroller.ScrollerGestureType.LeftMouseButtonGesture)
-        scroller = QScroller.scroller(viewport)
-        props = scroller.scrollerProperties()
-        props.setScrollMetric(
-            QScrollerProperties.ScrollMetric.HorizontalOvershootPolicy,
-            QScrollerProperties.OvershootPolicy.OvershootAlwaysOff,
-        )
-        scroller.setScrollerProperties(props)
-    outer.addWidget(scroll, 1)
+        for scroll in tab_scrolls:
+            viewport = scroll.viewport()
+            # Kioku finger drags reach Qt widgets as left-button input.
+            QScroller.grabGesture(viewport, QScroller.ScrollerGestureType.LeftMouseButtonGesture)
+            scroller = QScroller.scroller(viewport)
+            props = scroller.scrollerProperties()
+            props.setScrollMetric(
+                QScrollerProperties.ScrollMetric.HorizontalOvershootPolicy,
+                QScrollerProperties.OvershootPolicy.OvershootAlwaysOff,
+            )
+            scroller.setScrollerProperties(props)
+    tabs.setCurrentIndex(0)
+    outer.addWidget(tabs, 1)
 
     width_hint_label = _configure_label(QLabel("", dlg))
     outer.addWidget(width_hint_label)
@@ -756,33 +781,48 @@ def open_settings_dialog(
         cancel_btn.setEnabled(True)
 
         _refresh_width_hint()
+        active_index = tabs.currentIndex()
+        if not 0 <= active_index < len(tab_scrolls):
+            active_index = 0
+        active_scroll = tab_scrolls[active_index]
+        active_container = tab_containers[active_index]
         if focus_key:
             # Detaching a focused row otherwise walks Qt focus down every remaining row.
-            position = scroll.verticalScrollBar().value()
-            scroll.setFocus()
+            position = active_scroll.verticalScrollBar().value()
+            active_scroll.setFocus()
         repositioning = focus_key.startswith("reposition:")
         if repositioning:
             # Show rebuilt rows together so Qt computes their geometry and
             # scrollbar range before we reveal the destination.
-            container.hide()
-        _clear_layout(content)
+            active_container.hide()
+        for lay in tab_layouts:
+            _clear_layout(lay)
 
-        content.addWidget(_configure_label(QLabel(f"Kioku Fastbar v{ADDON_VERSION}", container)))
+        general = tab_layouts[0]
+        appearance = tab_layouts[1]
+        groups_lay = tab_layouts[2]
+        order_lay = tab_layouts[3]
+        general_box = tab_containers[0]
+        appearance_box = tab_containers[1]
+        groups_box = tab_containers[2]
+        order_box = tab_containers[3]
+
+        general.addWidget(_configure_label(QLabel(f"Kioku Fastbar v{ADDON_VERSION}", general_box)))
 
         # Global profile mode
-        pm_label = _configure_label(QLabel("Global Profile Mode", container))
-        pm_combo = _new_combo(container)
+        pm_label = _configure_label(QLabel("Global Profile Mode", general_box))
+        pm_combo = _new_combo(general_box)
         for val, text in (("auto", "Auto"), ("desktop", "Force Desktop"), ("mobile", "Force Mobile")):
             pm_combo.addItem(text, val)
         pm_combo.setCurrentIndex(max(0, pm_combo.findData(ctrl.draft["profile_mode"])))
         pm_combo.setEnabled(editable)
         pm_combo.currentIndexChanged.connect(lambda _i: ctrl.update_profile_mode(str(pm_combo.currentData())))
-        content.addWidget(pm_label)
-        content.addWidget(pm_combo)
+        general.addWidget(pm_label)
+        general.addWidget(pm_combo)
 
         # Active edited profile selector (remains active as a view switcher during lock)
-        ep_label = _configure_label(QLabel("Edited Profile", container))
-        ep_combo = _new_combo(container)
+        ep_label = _configure_label(QLabel("Edited Profile", general_box))
+        ep_combo = _new_combo(general_box)
         ep_combo.addItem("Desktop", "desktop")
         ep_combo.addItem("Mobile", "mobile")
         ep_combo.setCurrentIndex(0 if ctrl.active_profile == "desktop" else 1)
@@ -792,20 +832,25 @@ def open_settings_dialog(
                 _refresh_ui("profile")
 
         ep_combo.currentIndexChanged.connect(_on_profile_changed)
-        content.addWidget(ep_label)
-        content.addWidget(ep_combo)
+        general.addWidget(ep_label)
+        general.addWidget(ep_combo)
 
-        channel = _new_combo(container)
+        channel = _new_combo(general_box)
         channel.addItem("Stable", "stable")
-        channel.addItem("Dev (pre-releases)", "dev")
-        channel.setCurrentIndex(max(0, channel.findData(ctrl.draft["update_channel"])))
+        channel.addItem("Nightly", "nightly")
+        raw_channel = ctrl.draft.get("update_channel")
+        selected_channel = "nightly" if raw_channel in ("nightly", "dev") else "stable"
+        channel.setCurrentIndex(max(0, channel.findData(selected_channel)))
         channel.setEnabled(editable)
         channel.currentIndexChanged.connect(
             lambda _i: ctrl.draft.update(update_channel=channel.currentData()) if ctrl.is_editable else None
         )
-        content.addWidget(_configure_label(QLabel("Update Channel", container)))
-        content.addWidget(channel)
-        automatic = _TouchCheckBox("Automatically update Fastbar", container)
+        general.addWidget(_configure_label(QLabel("Update Channel", general_box)))
+        general.addWidget(channel)
+        channel_hint = _configure_label(QLabel(UPDATE_CHANNEL_STABLE_HINT, general_box))
+        channel_hint.setStyleSheet("padding: 4px;")
+        general.addWidget(channel_hint)
+        automatic = _TouchCheckBox("Automatically update Fastbar", general_box)
         automatic.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
         automatic.setMinimumWidth(0)
         automatic.setChecked(ctrl.draft["auto_update"])
@@ -813,7 +858,18 @@ def open_settings_dialog(
         automatic.toggled.connect(
             lambda checked: ctrl.draft.update(auto_update=bool(checked)) if ctrl.is_editable else None
         )
-        content.addWidget(automatic)
+        general.addWidget(automatic)
+
+        # Utility buttons
+        copy_btn = _configure_button(QPushButton("Copy Desktop to Mobile", general_box))
+        copy_btn.setEnabled(editable)
+        copy_btn.clicked.connect(lambda: (ctrl.copy_desktop_to_mobile(), _refresh_ui("copy")))
+        general.addWidget(copy_btn)
+
+        reset_btn = _configure_button(QPushButton("Reset Profile to Defaults", general_box))
+        reset_btn.setEnabled(editable)
+        reset_btn.clicked.connect(lambda: (ctrl.reset_active_profile(), _refresh_ui("reset")))
+        general.addWidget(reset_btn)
 
         prof = ctrl.draft["profiles"][ctrl.active_profile]
 
@@ -823,57 +879,57 @@ def open_settings_dialog(
             ("selection_dimming", "Selection dimming"),
             ("confirm_delete", "Confirm before deleting"),
         ):
-            cb = _TouchCheckBox(title, container)
+            cb = _TouchCheckBox(title, appearance_box)
             cb.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
             cb.setMinimumWidth(0)
             cb.setChecked(bool(prof[key]))
             cb.setEnabled(editable)
             cb.toggled.connect(lambda checked, k=key: ctrl.update_option(k, bool(checked)))
-            content.addWidget(cb)
+            appearance.addWidget(cb)
 
         # Density
-        d_combo = _new_combo(container)
+        d_combo = _new_combo(appearance_box)
         for val, text in (("short_labels", "Short Labels"), ("compact", "Compact (Icons Only)"), ("full_labels", "Full Labels")):
             d_combo.addItem(text, val)
         d_combo.setCurrentIndex(max(0, d_combo.findData(prof["density"])))
         d_combo.setEnabled(editable)
         d_combo.currentIndexChanged.connect(lambda _i: (ctrl.update_option("density", str(d_combo.currentData())), _refresh_width_hint()))
-        content.addWidget(_configure_label(QLabel("Density", container)))
-        content.addWidget(d_combo)
+        appearance.addWidget(_configure_label(QLabel("Density", appearance_box)))
+        appearance.addWidget(d_combo)
 
         # Size preset
-        s_combo = _new_combo(container)
+        s_combo = _new_combo(appearance_box)
         for val, text in (("small", "Small"), ("medium", "Medium"), ("large", "Large")):
             s_combo.addItem(text, val)
         s_combo.setCurrentIndex(max(0, s_combo.findData(prof["size_preset"])))
         s_combo.setEnabled(editable)
         s_combo.currentIndexChanged.connect(lambda _i: ctrl.update_option("size_preset", str(s_combo.currentData())))
-        content.addWidget(_configure_label(QLabel("Size Preset", container)))
-        content.addWidget(s_combo)
+        appearance.addWidget(_configure_label(QLabel("Size Preset", appearance_box)))
+        appearance.addWidget(s_combo)
 
         if SHOW_PR4_CONTROLS:
-            p_combo = _new_combo(container)
+            p_combo = _new_combo(appearance_box)
             p_combo.addItem("Top", "top")
             p_combo.addItem("Bottom", "bottom")
             p_combo.setCurrentIndex(0 if prof["placement"] == "top" else 1)
             p_combo.setEnabled(editable)
             p_combo.currentIndexChanged.connect(lambda _i: ctrl.update_option("placement", str(p_combo.currentData())))
-            content.addWidget(_configure_label(QLabel("Placement", container)))
-            content.addWidget(p_combo)
+            appearance.addWidget(_configure_label(QLabel("Placement", appearance_box)))
+            appearance.addWidget(p_combo)
 
-            kb_cb = _TouchCheckBox("Auto-hide when keyboard opens", container)
+            kb_cb = _TouchCheckBox("Auto-hide when keyboard opens", appearance_box)
             kb_cb.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
             kb_cb.setMinimumWidth(0)
             kb_cb.setChecked(bool(prof["keyboard_auto_hide"]))
             kb_cb.setEnabled(editable)
             kb_cb.toggled.connect(lambda checked: ctrl.update_option("keyboard_auto_hide", bool(checked)))
-            content.addWidget(kb_cb)
+            appearance.addWidget(kb_cb)
 
         # Group modes (single-column stacked for narrow phone widths)
-        content.addWidget(_configure_label(QLabel("Group Display Modes", container)))
+        groups_lay.addWidget(_configure_label(QLabel("Group Display Modes", groups_box)))
         for gid in GROUP_IDS:
-            content.addWidget(_configure_label(QLabel(GROUP_SPECS[gid].full_label, container)))
-            gc = _new_combo(container)
+            groups_lay.addWidget(_configure_label(QLabel(GROUP_SPECS[gid].full_label, groups_box)))
+            gc = _new_combo(groups_box)
             gc.addItem("Grouped Dropdown", "dropdown")
             gc.addItem("Individual Buttons", "individual")
             gc.setCurrentIndex(0 if prof["group_modes"][gid] == "dropdown" else 1)
@@ -881,27 +937,16 @@ def open_settings_dialog(
             gc.currentIndexChanged.connect(
                 lambda _i, g=gid, c=gc: (ctrl.update_group_mode(g, str(c.currentData())), _refresh_width_hint())
             )
-            content.addWidget(gc)
-
-        # Utility buttons
-        copy_btn = _configure_button(QPushButton("Copy Desktop to Mobile", container))
-        copy_btn.setEnabled(editable)
-        copy_btn.clicked.connect(lambda: (ctrl.copy_desktop_to_mobile(), _refresh_ui("copy")))
-        content.addWidget(copy_btn)
-
-        reset_btn = _configure_button(QPushButton("Reset Profile to Defaults", container))
-        reset_btn.setEnabled(editable)
-        reset_btn.clicked.connect(lambda: (ctrl.reset_active_profile(), _refresh_ui("reset")))
-        content.addWidget(reset_btn)
+            groups_lay.addWidget(gc)
 
         # Ordered list of both group anchors and action items (two-line stacked cards, zero drag-and-drop).
-        content.addWidget(_configure_label(QLabel("Toolbar Order & Placement", container)))
+        order_lay.addWidget(_configure_label(QLabel("Toolbar Order & Placement", order_box)))
         order: list[str] = list(prof["order"])
         focus_targets = {"profile": ep_combo, "copy": copy_btn, "reset": reset_btn}
         for idx, token in enumerate(order):
             if token not in GROUP_SPECS and token not in ACTION_SPECS:
                 continue
-            row_card = QWidget(container)
+            row_card = QWidget(order_box)
             row_card.setMinimumWidth(0)
             card_layout = QVBoxLayout(row_card)
             card_layout.setContentsMargins(
@@ -950,16 +995,16 @@ def open_settings_dialog(
             focus_targets[f"reposition:{token}"] = reposition
             controls_row.addWidget(reposition)
             card_layout.addLayout(controls_row)
-            content.addWidget(row_card)
+            order_lay.addWidget(row_card)
 
         if focus_key:
             if repositioning:
-                container.show()
+                active_container.show()
             focus_targets[focus_key].setFocus()
             if repositioning:
-                scroll.ensureWidgetVisible(focus_targets[focus_key])
+                active_scroll.ensureWidgetVisible(focus_targets[focus_key])
             else:
-                scroll.verticalScrollBar().setValue(position)
+                active_scroll.verticalScrollBar().setValue(position)
 
     def _on_replace_clicked() -> None:
         if not ctrl.can_replace_protected or ctrl.last_conflict:

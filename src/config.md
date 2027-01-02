@@ -12,23 +12,23 @@
 
 ## Settings Dialog (`FastbarSettingsDialog`)
 
-Open the single-column, touch-friendly scrollable Settings dialog from any entry point:
+Open the multi-tab, touch-friendly Settings dialog from any entry point:
 
 - **Tools → Add-ons → Kioku Fastbar → Config** (when Fastbar is loaded, enabled, and its callback is registered and reached)
 - **Browser → View → Fastbar Settings...** (always registered while Fastbar is loaded)
 - **More → Fastbar Settings** (when exposed by the active layout)
 - All-hidden toolbar fallback button (`fastbar_settings`)
 
+The dialog starts on the **General** tab. Tabs are **General**, **Appearance**, **Groups**, and **Order**.
+
 On Kioku, swipe up or down over the Settings options to scroll.
 
 ### Available controls
 
-- **Global Profile Mode**: `Auto` (Mobile on iOS/Android, Kioku, or width `< 600 pt`), `Force Desktop`, or `Force Mobile`.
-- **Edited Profile**: Switch between `Desktop` and `Mobile`. It starts with the automatically detected profile, falling back to `Mobile` before `Desktop`. When Settings is writable, it remembers your selection even if you close it with Cancel. In a read-only dialog, the selection lasts until you close it.
-- **Visibility & Appearance**: `Show toolbar by default`, `Density` (`Short Labels`, `Compact`, `Full Labels`), `Size Preset` (`Small`, `Medium`, `Large`), `Selection dimming`, `Confirm before deleting`.
-- **Group Display Modes**: `Grouped Dropdown` or `Individual Buttons` for `Flags`, `Tags`, `Schedule`, `Card`, and `More`.
-- **Toolbar Order & Placement**: Use ↑ and ↓ to move groups and actions one step. Tap **…** to jump to a numbered position. Enter a number from 1 through the last row and press Enter or tap **Move**. Other rows shift to make room. Apply or Save to keep the change. The **More** dropdown always appears at the far right. Its saved position still applies when you choose **Individual Buttons**. Actions in ordinary groups offer 4 states (`Pinned`, `In <Home Group>`, `In More`, `Hidden`); `group_more` actions offer 3 states (`Pinned`, `In More`, `Hidden`).
-- **Utilities**: `Copy Desktop to Mobile`, `Reset Profile to Defaults`, and `Reload`.
+- **General**: `Global Profile Mode` (`Auto` on iOS/Android, Kioku, or width `< 600 pt`; `Force Desktop`; or `Force Mobile`), `Edited Profile` (switch between `Desktop` and `Mobile`; it starts with the automatically detected profile, falling back to `Mobile` before `Desktop`. When Settings is writable, it remembers your selection even if you close it with Cancel. In a read-only dialog, the selection lasts until you close it), `Update Channel` (`Stable` default, or `Nightly` for prereleases), `Automatically update Fastbar`, `Copy Desktop to Mobile`, and `Reset Profile to Defaults`. Regular users should stay on **Stable**.
+- **Appearance**: `Show toolbar by default`, `Density` (`Short Labels`, `Compact`, `Full Labels`), `Size Preset` (`Small`, `Medium`, `Large`), `Placement` (`Top` or `Bottom`), `Auto-hide when keyboard opens`, `Selection dimming`, `Confirm before deleting`.
+- **Groups**: `Grouped Dropdown` or `Individual Buttons` for `Flags`, `Tags`, `Schedule`, `Card`, and `More`.
+- **Order**: Use ↑ and ↓ to move groups and actions one step. Tap **…** to jump to a numbered position. Enter a number from 1 through the last row and press Enter or tap **Move**. Other rows shift to make room. Apply or Save to keep the change. The **More** dropdown always appears at the far right. Its saved position still applies when you choose **Individual Buttons**. Actions in ordinary groups offer 4 states (`Pinned`, `In <Home Group>`, `In More`, `Hidden`); `group_more` actions offer 3 states (`Pinned`, `In More`, `Hidden`).
 
 On iPhone, the selection wheel covers the buttons at the bottom of Settings. Close the wheel to use them again. **Apply** saves your changes and keeps Settings open. **Save** saves and closes Settings. **Reload** discards unsaved edits and reads the saved settings again. **Cancel** closes Settings without saving any further edits.
 
@@ -50,4 +50,4 @@ Every config write passes through `src/config.py:save_config(...)`, which reads 
 
 ## GitHub updates
 
-Global settings `auto_update` (default true) and `update_channel` (default "stable", optional "dev") apply to both profiles. Dev includes newer stable releases. Save changes before checking manually from Tools. Automatic startup checks run at most every 12 hours. Restart to load installed updates.
+Global settings `auto_update` (default true) and `update_channel` (default `"stable"`, optional `"nightly"`) apply to both profiles. **Stable** installs the latest numbered stable release. **Nightly** also accepts numbered nightly prereleases and newer stable releases. Regular users should stay on **Stable**. Save changes before checking manually from Tools. Automatic update checks run on every app startup and respect the chosen Update Channel. Restart to load installed updates.
