@@ -190,7 +190,8 @@ def check(manual, channel=None):
     enabled, saved_channel = preferences()
     if not manual and not enabled:
         return None
-    override = channel if (manual and channel in ("stable", "nightly")) else None
+    normalized = "nightly" if channel == "dev" else channel
+    override = normalized if (manual and normalized in ("stable", "nightly")) else None
     active_channel = override or saved_channel
     if target(".fastbar-rollback").exists():
         raise RuntimeError("Restart to recover previous installation")

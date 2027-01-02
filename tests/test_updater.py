@@ -229,6 +229,9 @@ class Updates(unittest.TestCase):
         with patch.object(u, "candidate", return_value="3.0.0") as select:
             self.assertEqual(u.check(True, channel="nightly"), "No newer Fastbar release available.")
             select.assert_called_once_with("nightly", "3.0.0")
+        with patch.object(u, "candidate", return_value="3.0.0") as select:
+            self.assertEqual(u.check(True, channel="dev"), "No newer Fastbar release available.")
+            select.assert_called_once_with("nightly", "3.0.0")
         with patch.dict(sys.modules, {"aqt.utils": utils}), \
                 patch.object(u.threading, "Thread") as thread, \
                 patch.object(u, "check", return_value="No newer Fastbar release available.") as check_mock:
@@ -243,6 +246,9 @@ class Updates(unittest.TestCase):
         self.meta.write_text('{"config":{"auto_update":true,"update_channel":"stable"}}')
         with patch.object(u, "candidate", return_value="3.0.0") as select:
             self.assertEqual(u.check(False, channel="nightly"), "No newer Fastbar release available.")
+            select.assert_called_once_with("stable", "3.0.0")
+        with patch.object(u, "candidate", return_value="3.0.0") as select:
+            self.assertEqual(u.check(False, channel="dev"), "No newer Fastbar release available.")
             select.assert_called_once_with("stable", "3.0.0")
 
         self.meta.write_text('{"config":{"auto_update":true,"update_channel":"nightly"}}')
