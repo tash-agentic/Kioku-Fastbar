@@ -1912,6 +1912,157 @@ class TestTabbedSettingsDialog(unittest.TestCase):
             with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}):
                 open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
 
+    def test_check_updates_stable_default_and_production_updater_launch_wiring(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            fake_mw = object()
+            aqt_mod = types.ModuleType("aqt")
+            aqt_mod.mw = fake_mw  # type: ignore[attr-defined]
+            launch_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+            def _fake_launch(*args: Any, **kwargs: Any) -> None:
+                launch_calls.append((args, kwargs))
+
+            def exercise(_dlg: Any) -> None:
+                channel = next(
+                    c
+                    for c in state["combos"]
+                    if not c.deleted and [v for _, v in c.items] == ["stable", "nightly"]
+                )
+                self.assertEqual(channel.currentData(), "stable")
+                check_btn = next(b for b in state["buttons"] if not b.deleted and b.text == "Check for Updates")
+                check_btn.clicked.emit()
+                self.assertEqual(len(launch_calls), 1)
+                args, kwargs = launch_calls[0]
+                self.assertEqual(args, (fake_mw,))
+                self.assertTrue(kwargs["manual"])
+                self.assertEqual(kwargs["channel"], "stable")
+                on_result = kwargs["on_result"]
+                self.assertTrue(callable(on_result))
+
+                status_label = next(
+                    lbl for lbl in state["labels"] if not lbl.deleted and lbl.text == "Checking for stable updates..."
+                )
+                self.assertEqual(status_label.style, "")
+
+                on_result("No newer Fastbar release available.")
+                self.assertEqual(status_label.text, "No newer Fastbar release available.")
+                self.assertEqual(status_label.style, "")
+
+                on_result("Fastbar 3.1.0 installed. Restart to finish.")
+                self.assertEqual(status_label.text, "Fastbar 3.1.0 installed. Restart to finish.")
+                self.assertIn("#2e7d32", status_label.style)
+
+                on_result("Could not update Fastbar. Try again after restarting.")
+                self.assertEqual(status_label.text, "Could not update Fastbar. Try again after restarting.")
+                self.assertIn("#c62828", status_label.style)
+
+            qt, state = _build_fake_qt_module()
+            state["dialog_exec_hook"] = exercise
+            with patch.dict(sys.modules, {"aqt": aqt_mod, "aqt.qt": qt}), patch(
+                "src.updater.launch", side_effect=_fake_launch
+            ):
+                open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
+
+        # Production path without aqt.mw reports a friendly status without calling updater.launch.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+
+            def exercise_no_mw(_dlg: Any) -> None:
+                check_btn = next(b for b in state["buttons"] if not b.deleted and b.text == "Check for Updates")
+                check_btn.clicked.emit()
+                status_texts = [lbl.text for lbl in state["labels"] if not lbl.deleted]
+                self.assertIn("Update checks require a running Anki session.", status_texts)
+
+            qt, state = _build_fake_qt_module()
+            state["dialog_exec_hook"] = exercise_no_mw
+            with patch.dict(sys.modules, {"aqt": types.ModuleType("aqt"), "aqt.qt": qt}), patch(
+                "src.updater.launch"
+            ) as launch_mock:
+                open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
+                launch_mock.assert_not_called()
+
+    def test_check_updates_dialog_close_runtime_error_is_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            aqt_mod = types.ModuleType("aqt")
+            aqt_mod.mw = object()  # type: ignore[attr-defined]
+            captured: list[Any] = []
+
+            def _capture_launch(*_args: Any, **kwargs: Any) -> None:
+                captured.append(kwargs["on_result"])
+
+            def exercise(dlg: Any) -> None:
+                check_btn = next(b for b in state["buttons"] if not b.deleted and b.text == "Check for Updates")
+                check_btn.clicked.emit()
+                status_label = next(
+                    lbl for lbl in state["labels"] if not lbl.deleted and lbl.text == "Checking for stable updates..."
+                )
+
+                def _deleted_set_text(_text: str) -> None:
+                    raise RuntimeError("wrapped C/C++ object of type QLabel has been deleted")
+
+                status_label.setText = _deleted_set_text  # type: ignore[method-assign]
+                dlg.reject()
+
+            qt, state = _build_fake_qt_module()
+            state["dialog_exec_hook"] = exercise
+            with patch.dict(sys.modules, {"aqt": aqt_mod, "aqt.qt": qt}), patch(
+                "src.updater.launch", side_effect=_capture_launch
+            ):
+                open_settings_dialog(None, _FakeAddonManager(root), PACKAGE_ID)
+
+            self.assertEqual(len(captured), 1)
+            # Callback arriving after dialog close must swallow RuntimeError cleanly.
+            captured[0]("Fastbar 3.1.0 installed. Restart to finish.")
+            captured[0]("Could not update Fastbar. Try again after restarting.")
+
+    def test_check_updates_unsaved_nightly_then_cancel_leaves_saved_config_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_meta(root, PACKAGE_ID, {"config": default_config()})
+            mgr = _FakeAddonManager(root)
+            aqt_mod = types.ModuleType("aqt")
+            aqt_mod.mw = object()  # type: ignore[attr-defined]
+            launch_channels: list[str] = []
+
+            def _fake_launch(*_args: Any, **kwargs: Any) -> None:
+                launch_channels.append(kwargs["channel"])
+                kwargs["on_result"]("No newer Fastbar release available.")
+
+            def exercise(_dlg: Any) -> None:
+                channel = next(
+                    c
+                    for c in state["combos"]
+                    if not c.deleted and [v for _, v in c.items] == ["stable", "nightly"]
+                )
+                self.assertEqual(channel.currentData(), "stable")
+                channel.setCurrentIndex(channel.findData("nightly"))
+                channel.currentIndexChanged.emit(channel.idx)
+
+                check_btn = next(b for b in state["buttons"] if not b.deleted and b.text == "Check for Updates")
+                check_btn.clicked.emit()
+                self.assertEqual(launch_channels, ["nightly"])
+                self.assertEqual(mgr.write_calls, [])
+
+                cancel_btn = next(b for b in state["buttons"] if not b.deleted and b.text == "Cancel")
+                cancel_btn.clicked.emit()
+
+            qt, state = _build_fake_qt_module()
+            state["dialog_exec_hook"] = exercise
+            with patch.dict(sys.modules, {"aqt": aqt_mod, "aqt.qt": qt}), patch(
+                "src.updater.launch", side_effect=_fake_launch
+            ):
+                accepted = open_settings_dialog(None, mgr, PACKAGE_ID)
+
+            self.assertFalse(accepted)
+            self.assertEqual(launch_channels, ["nightly"])
+            self.assertEqual(mgr.write_calls, [])
+            self.assertEqual(_saved_config(root)["update_channel"], "stable")
+
     def test_active_tab_is_preserved_across_refresh_ui(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

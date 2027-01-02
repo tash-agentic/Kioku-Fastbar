@@ -4,15 +4,15 @@ Install **kioku-fastbar.ankiaddon** from the [latest public release](https://git
 
 ## Updates
 
-Fastbar checks GitHub in the background on startup at most once every 12 hours. GitHub receives an ordinary download request, without collection or profile data. Offline checks fail silently. Restart after an update to load the new code. Use **Tools → Check for Updates (Kioku Fastbar)** to check immediately, even with automatic checks off.
+Fastbar checks GitHub in the background on every startup. GitHub receives an ordinary download request, without collection or profile data. Offline checks fail silently. Restart after an update to load the new code. Tap **Check for Updates** in **Fastbar Settings → General** (or use **Tools → Check for Updates (Kioku Fastbar)**) to check immediately, even with automatic checks off.
 
-In Fastbar Settings, choose **Stable** (default) or **Dev** and save. Dev accepts numbered development pre-releases and newer stable versions. Switching back waits for a newer stable release and never downgrades. To stop automatic installation, turn off **Automatically update Fastbar**. Both choices apply across profiles.
+In **Fastbar Settings → General**, choose **Stable** (default) or **Nightly** and save. Regular users should stay on **Stable**. **Nightly** accepts numbered nightly pre-releases and newer stable versions. Switching back to **Stable** waits for a newer stable release and never downgrades. Tapping **Check for Updates** in Settings checks the currently selected channel right away without needing to save first. To stop automatic installation, turn off **Automatically update Fastbar**. Both choices apply across profiles.
 
 Updates trust this repository's release publishers. SHA-256 detects corruption, not compromise of the publishing account. Only the fixed package file list is replaced. Settings and user files stay in place. After a file lock, close other instances and restart to retry recovery. If the host cannot run the updater, reinstall the latest stable asset manually.
 
 ## Publishing
 
-After merge, advance the dev branch to the reviewed commit. Push a tag such as `v3.1.0-dev.1` there first. Install the pre-release manually on the test iPhone, select Dev, and verify cold startup, toolbar visibility after Browser layout restoration, touch actions, Settings persistence and manual checks. Test an upgrade with the next numbered pre-release. Check Desktop Anki too. Tag the tested commit `v3.1.0` only after those checks pass. The workflow stamps the package from the tag and publishes the archive and its checksum. Use increasing stable versions because each stable tag becomes Latest.
+Pushes to `master` automatically build and publish a numbered nightly pre-release (such as `v3.1.0-nightly.1`) with its archive and SHA-256 checksum. Install the nightly pre-release (or select **Nightly** in Fastbar Settings and tap **Check for Updates**) on the test iPhone, and verify cold startup, toolbar visibility after Browser layout restoration, touch actions, Settings persistence, and manual checks. Test an upgrade with the next numbered nightly pre-release. Check Desktop Anki too. Tag the tested commit `v3.1.0` only after those checks pass. The release workflow stamps the package from the tag and publishes the archive and its checksum. Use increasing stable versions because each stable tag becomes Latest.
 
 ## Upstream credits
 
