@@ -186,28 +186,36 @@ def preferences():
     return config.get("auto_update", True) is True, channel
 
 
-def check(manual):
-    enabled, channel = preferences()
+def check(manual, channel=None):
+    enabled, saved_channel = preferences()
     if not manual and not enabled:
         return None
+    normalized = "nightly" if channel == "dev" else channel
+    override = normalized if (manual and normalized in ("stable", "nightly")) else None
+    active_channel = override or saved_channel
     if target(".fastbar-rollback").exists():
         raise RuntimeError("Restart to recover previous installation")
     # Desktop installers may consume manifest.json. Read the restored version
     # from disk after recovery, never from a module cached during bootstrap.
     current = (ROOT / "version.txt").read_text(encoding="ascii").strip()
-    version = candidate(channel, current)
+    version = candidate(active_channel, current)
     if version == current:
         return "No newer Fastbar release available."
     files = download(version)
-    if preferences() != (enabled, channel):
+    if override is None and preferences() != (enabled, saved_channel):
         return "Update settings changed. Check again."
     install(files)
     return f"Fastbar {version} installed. Restart to finish."
 
 
-def launch(mw, manual=False, ready=None):
+def launch(mw, manual=False, ready=None, channel=None, on_result=None):
     def notify(message):
         def show():
+            if callable(on_result):
+                try:
+                    on_result(message)
+                except Exception:
+                    logging.getLogger(__name__).debug("Fastbar update callback failed", exc_info=True)
             from aqt.utils import tooltip
             tooltip(message)
 
@@ -222,7 +230,7 @@ def launch(mw, manual=False, ready=None):
         try:
             if ready is not None:
                 ready.wait()  # Never replace modules during the initial UI import.
-            message = check(manual)
+            message = check(manual, channel=channel)
         except Exception:
             logging.getLogger(__name__).debug("Fastbar update check failed", exc_info=True)
             message = "Could not update Fastbar. Try again after restarting."

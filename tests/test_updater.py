@@ -223,6 +223,48 @@ class Updates(unittest.TestCase):
             self.assertFalse(u.LOCK.locked())
             mw.taskman.run_on_main.assert_not_called()
 
+    def test_manual_channel_override_and_result_callback(self):
+        mw, utils = Mock(), Mock()
+        seen = []
+        with patch.object(u, "candidate", return_value="3.0.0") as select:
+            self.assertEqual(u.check(True, channel="nightly"), "No newer Fastbar release available.")
+            select.assert_called_once_with("nightly", "3.0.0")
+        with patch.object(u, "candidate", return_value="3.0.0") as select:
+            self.assertEqual(u.check(True, channel="dev"), "No newer Fastbar release available.")
+            select.assert_called_once_with("nightly", "3.0.0")
+        with patch.dict(sys.modules, {"aqt.utils": utils}), \
+                patch.object(u.threading, "Thread") as thread, \
+                patch.object(u, "check", return_value="No newer Fastbar release available.") as check_mock:
+            u.launch(mw, manual=True, channel="nightly", on_result=seen.append)
+            thread.call_args.kwargs["target"]()
+            check_mock.assert_called_once_with(True, channel="nightly")
+            mw.taskman.run_on_main.call_args.args[0]()
+            self.assertEqual(seen, ["No newer Fastbar release available."])
+            utils.tooltip.assert_called_once_with("No newer Fastbar release available.")
+
+    def test_automatic_check_ignores_channel_override(self):
+        self.meta.write_text('{"config":{"auto_update":true,"update_channel":"stable"}}')
+        with patch.object(u, "candidate", return_value="3.0.0") as select:
+            self.assertEqual(u.check(False, channel="nightly"), "No newer Fastbar release available.")
+            select.assert_called_once_with("stable", "3.0.0")
+        with patch.object(u, "candidate", return_value="3.0.0") as select:
+            self.assertEqual(u.check(False, channel="dev"), "No newer Fastbar release available.")
+            select.assert_called_once_with("stable", "3.0.0")
+
+        self.meta.write_text('{"config":{"auto_update":true,"update_channel":"nightly"}}')
+        with patch.object(u, "candidate", return_value="3.0.0") as select:
+            self.assertEqual(u.check(False, channel="stable"), "No newer Fastbar release available.")
+            select.assert_called_once_with("nightly", "3.0.0")
+
+        self.meta.write_text('{"config":{"auto_update":true,"update_channel":"stable"}}')
+        mw = Mock()
+        with patch.object(u.threading, "Thread") as thread, \
+                patch.object(u, "candidate", return_value="3.0.0") as select:
+            u.launch(mw, manual=False, channel="nightly")
+            thread.call_args.kwargs["target"]()
+            select.assert_called_once_with("stable", "3.0.0")
+            mw.taskman.run_on_main.assert_not_called()
+
     def test_boot_isolation(self):
         calls = []
         ui = Mock()

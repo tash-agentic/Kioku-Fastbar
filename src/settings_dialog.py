@@ -480,6 +480,7 @@ def open_settings_dialog(
     *,
     resolve_addon_id: Optional[Callable[[], str]] = None,
     on_saved_config: Optional[Callable[[dict[str, Any]], None]] = None,
+    on_check_updates: Optional[Callable[[str, Callable[[str], None]], None]] = None,
 ) -> bool:
     """Launch the tabbed Qt 6 ``FastbarSettingsDialog``."""
     from aqt.qt import (  # type: ignore[import-not-found]
@@ -966,6 +967,43 @@ def open_settings_dialog(
         channel_hint = _configure_label(QLabel(UPDATE_CHANNEL_STABLE_HINT, general_box))
         channel_hint.setStyleSheet("padding: 4px;")
         general.addWidget(channel_hint)
+
+        def _on_check_updates_clicked() -> None:
+            if not ctrl.is_editable:
+                return
+            raw_ch = ctrl.draft.get("update_channel")
+            chosen = "nightly" if raw_ch in ("nightly", "dev") else "stable"
+            status_label.setText(f"Checking for {chosen} updates...")
+            status_label.setStyleSheet("")
+
+            def _report_result(message: str) -> None:
+                try:
+                    status_label.setText(str(message))
+                    if "installed" in str(message).lower():
+                        status_label.setStyleSheet("color: #2e7d32;")
+                    elif "could not" in str(message).lower():
+                        status_label.setStyleSheet("color: #c62828;")
+                    else:
+                        status_label.setStyleSheet("")
+                except RuntimeError:
+                    pass
+
+            if on_check_updates is not None:
+                on_check_updates(chosen, _report_result)
+                return
+            mw = getattr(sys.modules.get("aqt"), "mw", None)
+            if mw is None:
+                _report_result("Update checks require a running Anki session.")
+                return
+            from . import updater
+
+            updater.launch(mw, manual=True, channel=chosen, on_result=_report_result)
+
+        check_updates_btn = _configure_button(QPushButton("Check for Updates", general_box))
+        check_updates_btn.setEnabled(editable)
+        check_updates_btn.clicked.connect(_on_check_updates_clicked)
+        general.addWidget(check_updates_btn)
+
         automatic = _TouchCheckBox("Automatically update Fastbar", general_box)
         automatic.setMinimumHeight(TOUCH_MIN_HEIGHT_PT)
         automatic.setMinimumWidth(0)
